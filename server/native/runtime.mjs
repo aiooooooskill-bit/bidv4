@@ -479,8 +479,9 @@ export class BusinessRuntime{
     if(state.lot){const inputs=await business(this.ctx,'lot_inputs_status',{task_id:tid});if(inputs.pending.length){
      await this.updateRecord(record,{input_reminded:true,outcome:null,end_seq:null});
      await this.applyStageTools(handle.agent,'lot-confirm');
+     owner.waitingForIdle=true;delete owner.endSeq;
      handle.agent.followup(createUserMessage({source:{kind:'ooo-bidpliot-input-confirmation'},content:[{type:'text',text:'本包编制输入尚未确认，正文未放行。本次仅补一次原生提问：使用下列真实id一次ask_user_question，然后立刻停轮。不能写入、派发或重建清单。待确认项：'+JSON.stringify(inputs.pending)}]}));
-     await handle.agent.whenIdle();owner.endSeq=handle.agent.session.snapshotEvents().at(-1)?.seq;owner.questions=structuredClone(this.ctx.sessionProjections.snapshot(handle.agent.session,['userQuestions']).values.userQuestions??{});await this.ctx.sessions.flush(handle.agent.session);
+     await handle.agent.whenIdle();owner.waitingForIdle=false;owner.endSeq=handle.agent.session.snapshotEvents().at(-1)?.seq;owner.questions=structuredClone(this.ctx.sessionProjections.snapshot(handle.agent.session,['userQuestions']).values.userQuestions??{});await this.ctx.sessions.flush(handle.agent.session);
      record=await jsonFile(join(actions,tid,'latest.json'));view=this.executionView(record,handle.agent);
     }}
    }
