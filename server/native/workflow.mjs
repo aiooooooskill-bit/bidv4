@@ -76,6 +76,7 @@ export class Workflows{
    const lotResult=await this.runLots(tid,record,ready,agent);
    if(lotResult===true){await save(tid,record);ready.resolve();return;}
    if(lotResult==='discovered')agent=null;
+   if(record.session_id)ready.resolve();
    while(record.index<(record.options.analysis_only?1:record.options.include_review?stages.length:stages.length-1)&&record.state==='running'){
     const kind=stages[record.index];let settlement=this.runtime.settling.get(tid);record.stage=kind;await save(tid,record);
     let state=await this.runtime.state(tid);
