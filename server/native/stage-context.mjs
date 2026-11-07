@@ -6,7 +6,7 @@ import {toolPairingBalancedBefore,toolPairingBalancedAfter} from '@deepseek-ai/d
 
 // Keep user messages, question/answer units, and conversational conclusions verbatim.
 // Program-generated stage instructions retire with their stage, never as user intent.
-// Multi-lot retries also retire prior model prose: an unverified completion
+// Analysis, outline and multi-lot retries retire prior model prose: an unverified completion
 // claim must not become a current fact. Original events remain in the archive.
 export function stageRegions(session,beforeSeq,{retireModelText=false,preserveSourceReads}={}){
  const regions=[];let unit=[],run=[];
@@ -21,7 +21,7 @@ export function stageRegions(session,beforeSeq,{retireModelText=false,preserveSo
    return block.name==='read_source'?unit.some(item=>item.message?.role==='tool'&&!item.message.isError&&item.message.toolCallId===block.id&&preserveSourceReads.paths.includes(item.event.data.meta?.path)):preserveSourceReads.paths.includes(args.file_path);
   }));
   const eligible=!sourceRead&&unit.every(({seq,message})=>seq<beforeSeq&&message&&(
-   message.role==='user'&&message.source?.kind==='ooo-bidpliot-stage'||message.role==='tool'||message.role==='assistant'&&(retireModelText||message.content.some(b=>b.type==='tool-call'))
+   message.role==='user'&&message.source?.kind?.startsWith('ooo-bidpliot-')||message.role==='tool'||message.role==='assistant'&&(retireModelText||message.content.some(b=>b.type==='tool-call'))
   ))&&!unit.some(({message})=>message?.content.some(b=>b.type==='tool-call'&&b.name==='ask_user_question'));
   if(eligible&&toolPairingBalancedBefore(session,unit[0].seq))run.push(...unit);else flush();
   unit=[];

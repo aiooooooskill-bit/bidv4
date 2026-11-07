@@ -87,7 +87,7 @@ export class BusinessRuntime{
  async enterStage(agent,record,signal){
   if(record.history_before_seq==null||record.stage_context||record.end_seq!=null||record.stopped_at)return;
   const engine=this.ctx.agentPresets.serviceFor(agent,'compaction');
-  let retireModelText=['review','analyse','discover'].includes(record.kind);try{await access(join(dataRoot,'workspace',record.task_id,'_meta/lot.json'));retireModelText=true}catch(error){if(error.code!=='ENOENT')throw error}
+  let retireModelText=['review','analyse','discover','outline'].includes(record.kind);try{await access(join(dataRoot,'workspace',record.task_id,'_meta/lot.json'));retireModelText=true}catch(error){if(error.code!=='ENOENT')throw error}
   const preserveSourceReads=record.kind==='analyse'&&record.analysis_document_index>0?{fromSeq:record.start_seq,paths:(await evidenceSourceNames(record.task_id)??[]).flatMap(name=>{const file='work/parse/'+name+'/'+name+'.md';return [file,join(dataRoot,'workspace',record.task_id,file)]})}:undefined;
   const context=await engine.enterStage(agent,{preserveSourceReads,beforeSeq:record.history_before_seq,directory:join(dataRoot,'workspace',record.task_id,'work/context',record.action_id),signal,retireModelText});
   await this.updateRecord(record,{stage_context:context});
