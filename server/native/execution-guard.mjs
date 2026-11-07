@@ -35,6 +35,7 @@ export function installExecutionGuard(ctx,{structureWritten,analysisWritten}={})
   // own the answer and resume the same stage. A model may otherwise request
   // an indefinite native-dialog wait, leaving the page unable to answer.
   if(exec.agent&&exec.name==='ask_user_question'&&taskForAgent(exec.agent)){
+   if(!Array.isArray(exec.arguments.questions))throw new BusinessError(422,'questions必须是原生对象数组，不能是JSON字符串；例如 {"questions":[{"id":"实际待答id","question":"具体问题"}]}。保留实际问题与id，仅修正参数类型。');
    const tid=taskForAgent(exec.agent);let scoped=false;
    try{await readFile(join(dataRoot,'workspace',tid,'_meta/lot.json'));scoped=true}catch(error){if(error.code!=='ENOENT')throw error}
    let record;try{record=JSON.parse(await readFile(join(dataRoot,'actions',tid,'latest.json'),'utf8'))}catch(error){if(error.code!=='ENOENT')throw error}
@@ -42,7 +43,7 @@ export function installExecutionGuard(ctx,{structureWritten,analysisWritten}={})
    if(scoped&&['build','body','promises'].includes(record?.kind)){
     const inputs=await business(ctx,'lot_inputs_status',{task_id:tid},{signal:exec.signal});
     if(!inputs.ok&&!inputs.pending.length)throw new BusinessError(409,inputs.error+'；输入清单尚未成功登记，不能绕过plan_lot_inputs直接提问');
-    if(inputs.pending.length){const ids=exec.arguments.questions?.map(q=>q.id)??[];if(ids.length!==inputs.pending.length||new Set(ids).size!==ids.length||inputs.pending.some(f=>!ids.includes(f.id)))throw new BusinessError(409,'请使用本包输入清单pending中的真实id一次提问全部待确认事项；页面答复将按id落盘')}
+    if(inputs.pending.length){const ids=exec.arguments.questions.map(q=>q?.id);if(ids.length!==inputs.pending.length||new Set(ids).size!==ids.length||inputs.pending.some(f=>!ids.includes(f.id)))throw new BusinessError(409,'请使用本包输入清单pending中的真实id一次提问全部待确认事项；页面答复将按id落盘')}
    }
    exec.arguments={...exec.arguments,timeout:1};
    const result=await next();
