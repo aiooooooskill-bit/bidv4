@@ -20,8 +20,10 @@ class LotInputField(BaseModel):
 
 
 def lot_input_context() -> dict:
-    """仅多包子项目：读取本包实际目录与模板空位及已确认主体。先生成并校验写作指引，再调用；逐个章节决定输入，不能遗漏实际模板字段。不预设报价、税率等业务参数。"""
-    return lot_inputs.context(runctx.current_run().task_id)
+    """仅多包子项目：先完成写作指引，再读取实际目录、模板空位与已确认主体。登记完整后仅返回当前确认状态和pending问题，不再规划或重建输入；按pending原生提问后停轮。登记未完整时逐章覆盖实际模板字段，不预设报价、税率等业务参数。"""
+    tid = runctx.current_run().task_id
+    current = lot_inputs.status(tid)
+    return current if current.get('complete') else lot_inputs.context(tid)
 
 
 def plan_lot_inputs(basis: str, fields: list[LotInputField], section_decisions: dict[str, str]) -> dict:
