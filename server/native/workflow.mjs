@@ -35,7 +35,10 @@ export class Workflows{
   if(options.resume&&record){if(['running','needs_input'].includes(state.execution?.state)&&state.execution.action_id!==record.action_id)throw new BusinessError(409,'项目已有其他执行');if(state.execution?.state==='needs_input')return record}
   this.validateInputs(state,options.resume&&record?record.options.analysis_only:options.analysis_only===true);
   if(options.resume&&record&&!['completed','stopped'].includes(record.state)){
-   if(record.session_id&&(state.execution?.action_id!==record.action_id||state.execution.state==='stopped'||state.execution.state==='failed'))record.session_id=null;
+   if(record.session_id&&(state.execution?.action_id!==record.action_id||state.execution.state==='stopped'||state.execution.state==='failed')){
+    const resumed=state.execution?.action_id===record.action_id&&state.execution.state==='failed'&&await this.runtime.resumeAnalysis(tid,record.action_id,state);
+    if(!resumed)record.session_id=null;
+   }
    for(let index=0;index<record.index;index++){const stage=stages[index];let valid=true;if(['analyse','outline'].includes(stage)){try{await this.runtime.requireCurrent(tid,stage,state)}catch(e){if(e.status!==409)throw e;valid=false}}if(stage==='build')valid=deliveryReady(state);if(!valid){record.index=index;record.completed=record.completed.slice(0,index);record.session_id=null;break}}
    if(!record.session_id){record.attempt=(record.attempt??0)+1;record.payload=null}
   }else record={id:randomUUID(),state:'running',index:0,completed:[],options:{page_target:options.page_target??null,numbering:options.numbering??'decimal',include_review:options.include_review===true,analysis_only:options.analysis_only===true},parent_workflow_id:options.parent_workflow_id??null,session_id:null,attempt:0};

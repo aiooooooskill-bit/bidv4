@@ -27,7 +27,7 @@ function eventsView(events,questions,live){
  const end=events.findLast(e=>e.type==='turn/end');const reason=end?.data.reason;
  const pending=(questions.active??[]).filter(q=>q.state==='continued');
  const state=pending.length?'needs_input':live?.status==='running'?'running':reason?.kind==='error'?'failed':reason?.kind==='aborted'?(reason.reason?.kind==='hook'?'failed':'stopped'):reason?.kind==='completed'?'completed':'failed';
- return {state,error:reason?.kind==='error'?reason.error?.message:reason?.kind==='aborted'&&reason.reason?.kind==='hook'?reason.reason.reason:state==='failed'?'执行中断，成果已保留，请读取成果后重新发起所需阶段。':undefined,questions:pending};
+ return {state,error:reason?.kind==='error'?reason.error?.message:reason?.kind==='aborted'&&reason.reason?.kind==='hook'?reason.reason.reason:state==='failed'?(reason?.kind==='max-tokens'?'模型单次输出达到上限，成果已保留，可继续当前阶段。':'执行中断，成果已保留，请读取成果后重新发起所需阶段。'):undefined,questions:pending};
 }
 export class BusinessRuntime{
  constructor(ctx){this.ctx=ctx;this.settling=new Map();this.executionOwners=new Map();this.handles=new Map();this.admissions=new Set();this.pendingHandles=new Map();this.knowledge=new Map();this.closed=false;this.presetDisposers=[];this.stageTools=new Map();this.workflows=new Workflows(this)}
@@ -234,6 +234,22 @@ export class BusinessRuntime{
  }
  async updateRecord(record,patch){
   const dir=join(actions,record.task_id);for(const name of (await readdir(dir)).filter(n=>n.endsWith('.json'))){const path=join(dir,name),stored=await jsonFile(path);if(stored.action_id===record.action_id)await atomic(path,{...stored,...patch})}
+ }
+ async resumeAnalysis(tid,actionId,state){
+  // A user resume keeps completed topics and evidence in their original action.
+  const record=await jsonFile(join(actions,tid,'latest.json'));
+  if(record?.action_id!==actionId||record.kind!=='analyse'||record.outcome?.state!=='failed'||record.stopped_at||record.input_version!==state.input_versions.analyse)return false;
+  const handle=await this.handle(record);
+  if(handle.agent.status==='running'||handle.agent.session.snapshotEvents().findLast(e=>e.type==='turn/end')?.data.reason.kind!=='max-tokens')return false;
+  const prompt='继续原动作的当前解读主题。此前已保存的主题保留，不重复生成。当前主题若已保存，只核对完成状态后结束，由页面推进下一主题；尚未保存则复用已成功取证的编号，完成本主题。'+await analysisTopicPrompt(record,state);
+  await this.settling.get(tid);
+  await writeFile(join(locks,tid),String(process.pid),{flag:'wx'});
+  try{
+   await this.updateRecord(record,{outcome:null,end_seq:null,analysis_progress:null,analysis_file_reminders:0});
+   await this.applyStageTools(handle.agent,'analyse');
+   handle.agent.followup(createUserMessage({source:{kind:'ooo-bidpliot-stage',stage:'analyse',actionId},content:[{type:'text',text:prompt}]}));
+   this.track(handle,tid,actionId);return true;
+  }catch(error){await this.updateRecord(record,{outcome:record.outcome,end_seq:record.end_seq,analysis_progress:record.analysis_progress??null,analysis_file_reminders:record.analysis_file_reminders??0});await unlink(join(locks,tid)).catch(()=>{});throw error}
  }
  executionView(record,agent){
   const owner=this.executionOwners.get(record.task_id),owned=owner?.actionId===record.action_id&&owner.agent===agent;
