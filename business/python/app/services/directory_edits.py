@@ -9,7 +9,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from .. import artifact_store
-from ..tools.body_contract import document_name, multi_volume, volume_key, sanitize_name
+from ..tools.body_contract import document_name, multi_volume, volume_key, sanitize_name, section_identity
 from ..work_paths import resolve_work_path
 from . import build_state
 from .errors import BusinessError
@@ -58,8 +58,8 @@ def rename_paths(previous, content, renames, existing_paths):
     result = {}
     destinations = set()
     for rename in renames:
-        old = [(vol, node) for vol, node in before if vol == rename.volume and node['目录名称'] == rename.from_title]
-        new = [(vol, node) for vol, node in after if vol == rename.volume and node['目录名称'] == rename.to_title]
+        old = [(vol, node) for vol, node in before if vol == rename.volume and section_identity(node) == rename.from_title]
+        new = [(vol, node) for vol, node in after if vol == rename.volume and section_identity(node) == rename.to_title]
         if not old or not new:
             raise BusinessError(409, '章节改名依据已变化，请读取最新目录后重新编辑：' + rename.from_title)
         source = _body_path(previous, rename.volume, rename.from_title)
@@ -76,21 +76,21 @@ def rename_paths(previous, content, renames, existing_paths):
     # 单册/多册变化也按未改名的同册同名节点同步目录，已有父节点正文一并保留。
     renamed = {(r.volume, r.from_title) for r in renames}
     for volume, node in before:
-        title = node['目录名称']
+        title = section_identity(node)
         if node.get('children') and _path_key(_body_path(previous, volume, title)) not in existing_keys:
             continue
-        if (volume, title) not in renamed and any(vol == volume and n['目录名称'] == title for vol, n in after):
+        if (volume, title) not in renamed and any(vol == volume and section_identity(n) == title for vol, n in after):
             source, target = _body_path(previous, volume, title), _body_path(content, volume, title)
             if source != target:
                 result[source] = target
     # 叶子必定需要正文；父节点仅在持有正文时占用文件名。考虑本次改名后的落点。
     mapped_keys = {_path_key(source): _path_key(target) for source, target in result.items()}
     body_keys = {mapped_keys.get(_path_key(path), _path_key(path)) for path in existing_paths}
-    body_keys.update(_path_key(_body_path(content, vol, node['目录名称']))
+    body_keys.update(_path_key(_body_path(content, vol, section_identity(node)))
                      for vol, node in after if not node.get('children'))
     paths = set()
     for volume, node in after:
-        key = _path_key(_body_path(content, volume, node['目录名称']))
+        key = _path_key(_body_path(content, volume, section_identity(node)))
         if key in body_keys:
             if key in paths:
                 raise BusinessError(422, '同册章节文件名重复，请调整标题：' + node['目录名称'])
@@ -138,7 +138,19 @@ def preserve_bodies(tid, previous, content, renames):
                 titles = state.setdefault('section_titles', {}).setdefault(target, [])
                 if rename.from_title not in titles:
                     titles.append(rename.from_title)
-        if mapping or renames:
+        before_labels = {(vol, section_identity(node)): node['目录名称'] for vol, node in _nodes(previous)}
+        label_changed = False
+        for volume, node in _nodes(content):
+            identity = section_identity(node)
+            old_title = before_labels.get((volume, identity))
+            if old_title and old_title != node['目录名称']:
+                target = _body_path(content, volume, identity)
+                if (root / target).is_file():
+                    titles = state.setdefault('section_titles', {}).setdefault(target, [])
+                    if old_title not in titles:
+                        titles.append(old_title)
+                        label_changed = True
+        if mapping or renames or label_changed:
             build_state.save(tid, state)
         yield
     except BaseException:

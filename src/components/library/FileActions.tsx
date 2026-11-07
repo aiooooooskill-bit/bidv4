@@ -1,3 +1,4 @@
+import {useWorkbenchVisible} from '../../lib/workbenchVisibility';
 import {useEffect,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
 import {autoUpdate,computePosition,flip,hide,offset,shift,size} from '@floating-ui/dom';
@@ -13,7 +14,9 @@ function FileActionIcon({name}:{name:'refresh'|'trash'|'folder-x'}){
  </svg>;
 }
 export function FileActions({kind,name,path,versionQuery,disabled=false,builtin=false,blockCount=0,block,onBusyChange,onChanged}:Props){
+ const visible=useWorkbenchVisible();
  const [over,setOver]=useState(false),[menu,setMenu]=useState(false),[action,setAction]=useState<Action|null>(null),[file,setFile]=useState<File|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState(''),[progress,setProgress]=useState<UploadProgress|null>(null),[committed,setCommitted]=useState(false);
+ useEffect(()=>{if(!visible)setMenu(false)},[visible]);
  const input=useRef<HTMLInputElement>(null),lock=useRef(false),mounted=useRef(true),more=useRef<HTMLButtonElement>(null),root=useRef<HTMLDivElement>(null),menuElement=useRef<HTMLDivElement>(null);
  useEffect(()=>()=>{mounted.current=false},[]);
  useEffect(()=>{onBusyChange?.(busy);return()=>onBusyChange?.(false)},[busy]);
@@ -65,7 +68,7 @@ export function FileActions({kind,name,path,versionQuery,disabled=false,builtin=
   }
  }}>
   <button disabled={disabled||busy||builtin} onClick={()=>open('replace')}>更换文件</button>
-  <div className="library-more"><button ref={more} aria-label="更多文件操作" aria-expanded={menu} aria-controls="library-file-menu" disabled={disabled||busy||builtin} onClick={()=>setMenu(v=>!v)}>更多 ▾</button>{menu?createPortal(<div className="bid-ui library-ui library-menu-layer"><div ref={menuElement} id="library-file-menu" className="library-file-menu" style={{visibility:'hidden'}}>
+  <div className="library-more"><button ref={more} aria-label="更多文件操作" aria-expanded={menu} aria-controls="library-file-menu" disabled={disabled||busy||builtin} onClick={()=>setMenu(v=>!v)}>更多 ▾</button>{menu&&visible?createPortal(<div className="bid-ui library-ui library-menu-layer"><div ref={menuElement} id="library-file-menu" className="library-file-menu" style={{visibility:'hidden'}}>
    {kind!=='template'?<div className="library-menu-section" role="group" aria-label="文件处理"><div className="library-menu-heading" aria-hidden="true">文件处理</div><button onClick={()=>open('recognize')}><FileActionIcon name="refresh"/><span>{kind==='kb'?'重新识别':'重新解析来源文件'}</span></button></div>:null}
    <div className="library-menu-section" role="group" aria-label="删除"><div className="library-menu-heading" aria-hidden="true">删除</div>{block?<button className="library-menu-danger" onClick={()=>open('delete-block')}><FileActionIcon name="trash"/><span>删除当前素材</span></button>:null}<button className="library-menu-danger" onClick={()=>open('delete')}><FileActionIcon name={kind==='mt'?'folder-x':'trash'}/><span>{kind==='mt'?'删除来源文件及全部关联素材':'删除资料'}</span></button></div>
   </div></div>,document.body):null}</div>

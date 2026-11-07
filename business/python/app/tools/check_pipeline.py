@@ -12,8 +12,7 @@
   「修订=用户」标记 = 用户界面保存时服务端盖的首行注释（程序可靠侧）
 - 新鲜度 = 来源 meta.generated_at 晚于产物文件修改时间（mtime，OS 时钟）即报；
   两端均为程序写/OS 记的可靠侧；界面编辑/恢复会刷新 mtime——方向是漏报不误报
-- 正文阶段：body/ 节文件（.docx 现役形态、旧 .md 兼容；同名并存以 docx 为准并
-  报事实）与目录产物（tender.directory 当前内容）叶子按「清洗后标题」
+- 正文阶段：body/ DOCX 节文件与目录产物（tender.directory 当前内容）叶子按「清洗后标题」
   对账（映射契约见 tools/body_contract.py），新鲜度 = 产物 content.json 的 mtime；
   「整本-」合册文件是派生产物不算节；标题改版后失配在此报事实，重写范围由用户裁决。
   extra 侧按全部叶子对账（模板填充类产出的格式件文件是合法节文件），missing 侧
@@ -29,7 +28,6 @@ from pathlib import Path
 from .. import runctx
 from ..artifact_store import sources_dir, work_dir
 from . import body_contract
-from .validate_body import _BLOCK_ID_RE, _parse_guide_rows
 _SECTIONS = ('structure', 'requirements-qualification', 'requirements-submission', 'requirements-business', 'requirements-format', 'disqualification', 'evaluation', 'clarifications')
 _PARSE_EXTS = ('md', 'outline.json', 'meta.json')
 
@@ -206,39 +204,19 @@ def check_pipeline_state() -> str:
                 stale = [p for p in section_files if dir_mtime is not None and p.stat().st_mtime < dir_mtime]
                 if stale:
                     lines.append('[body] 目录产物更新晚于正文最后修改（可能基于旧目录，重写范围由用户裁决）：' + '、'.join((p.relative_to(bdir).as_posix() for p in stale)))
-                if guide_ok:
-                    pending: dict[tuple[str, str], tuple[str, str, int]] = {}
-                    try:
-                        guide_text = (bdir / body_contract.GUIDE_NAME).read_text(encoding='utf-8', errors='replace')
-                    except OSError:
-                        guide_text = ''
-                    for _lineno, cells, cols in _parse_guide_rows(guide_text):
-                        title = cells[cols['节']].strip()
-                        matches = [(vol, name) for vol, name, _mode in targets if title == (f'{vol}/{name}' if multi else name)]
-                        if len(matches) != 1:
-                            continue
-                        vol, title = matches[0]
+                if guide_ok and missing:
+                    pending = []
+                    for vol, title, mode in targets:
                         key = (body_contract.volume_key(vol) if multi else '', body_contract.sanitize_name(title))
-                        if key not in known or key in actual:
-                            continue
-                        note_i = next((i for k, i in cols.items() if '缺口' in k or '备注' in k), 4)
-                        note = cells[note_i] if note_i < len(cells) else ''
-                        if '物理附件' in note:
-                            continue
-                        mode_i = cols['模式']
-                        raw_mode = cells[mode_i].strip() if mode_i < len(cells) else ''
-                        mode = raw_mode if raw_mode and raw_mode != '—' else '模式未填'
-                        mat_i = cols.get('素材', 3)
-                        mat = cells[mat_i] if mat_i < len(cells) else ''
-                        label = f'{key[0]}/{key[1]}' if key[0] else key[1]
-                        pending[key] = (label, mode, len(_BLOCK_ID_RE.findall(mat)))
-                    for key in sorted(missing - set(pending)):
-                        label = f'{key[0]}/{key[1]}' if key[0] else key[1]
-                        pending[key] = (label, '指引缺行', 0)
-                    if pending:
-                        lines.append(f'[body] 待写节清单（共 {len(pending)}，派发分组与波次由你按技能规则自行规划；物理附件类不在此列）：')
-                        for label, mode, nmat in pending.values():
-                            lines.append(f'  {label}（{mode}·素材{nmat}块）')
+                        if key in missing:
+                            pending.append((f'{vol}/{title}' if multi else title, mode))
+                    lines.append(f'[body] 待写节清单（共 {len(pending)}）：')
+                    lines.extend(f'  {title}（{mode}）' for title, mode in pending)
+        from ..services.build_state import read as read_build_state, sections as build_sections
+        known_paths = {item['path'] for item in build_sections(task_id)}
+        waiting = sorted(set(read_build_state(task_id).get('pending_sections', {})) & known_paths)
+        if waiting:
+            lines.append('[body] 以下章节写入后尚未逐节校验，合册前请分别调用 validate_body：' + '、'.join(waiting))
         if mtimes and (not data):
             lines.append('[freshness] 无法核对（来源确认单不可用）')
         elif mtimes:

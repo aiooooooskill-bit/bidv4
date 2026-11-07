@@ -3,7 +3,7 @@ import {useNavigationGuard} from './NavigationGuard';
 import {request,json,ApiError,type Flow} from '../api';
 import {numberTree,type NumberedNode} from '../lib/directoryNumbering';
 import {findInDocs,promote,demote,canDemote,moveSibling,moveTo,canMoveTo,findParent,type DirectoryData,type EditNode} from '../lib/directoryTree';
-import {businessText} from './MarkdownDocument';
+import {displayText} from '../lib/displayText';
 import {reportError,clearNotice} from './NoticeCenter';
 import {Modal} from './Modal';
 type Directory=NonNullable<Flow['directory']>;
@@ -11,6 +11,8 @@ type EditorAction={kind:'rename'|'add'|'move';id?:string;docIndex:number};
 const signature=(data:DirectoryData)=>JSON.stringify(data,(key,value)=>key==='_id'?undefined:value);
 function editable(content:DirectoryData){const next=structuredClone(content);const walk=(nodes:EditNode[])=>nodes.forEach(n=>{n._id=crypto.randomUUID();walk(n.children??[])});next.response_documents?.forEach(d=>walk(d.directory??[]));return next}
 const allNodes=(nodes:EditNode[]):EditNode[]=>nodes.flatMap(n=>[n,...allNodes(n.children??[])]);
+const identity=(node:EditNode)=>node.章节标识||node.目录名称;
+const newIdentity=(title:string)=>'〔'+crypto.randomUUID().slice(0,8)+'〕'+title.replace(/[\\/:*?"<>|\r\n\t]/g,' ').replace(/\s+/g,' ').trim().slice(0,45);
 const stateLabels={missing:'未生成',ready:'已生成',stale:'待更新',unverified:'待核对',draft:'待完成'};
 export function DirectoryPanel({tid,value,onSaved,onSelect,locked=false,selected,statuses}:{tid:string;value:Directory;locked?:boolean;selected?:{volume:string;title:string}|null;statuses?:Flow['body_sections'];onSaved:()=>Promise<void>;onSelect:(volume:string,title:string)=>void}){
  const {mark}=useNavigationGuard();
@@ -29,10 +31,10 @@ export function DirectoryPanel({tid,value,onSaved,onSelect,locked=false,selected
  const save=async(force=false)=>{
   if(!draft||disabled||saveLock.current)return;saveLock.current=true;setBusy(true);setSaved(false);
   try{
-   const validate=(nodes:EditNode[],titles:Set<string>,depth=1)=>nodes.forEach(n=>{if(!n.目录名称.trim())throw new ApiError(422,'章节标题不能为空');if(depth>5)throw new ApiError(422,'目录最多支持五层');if(!n.children?.length){if(titles.has(n.目录名称))throw new ApiError(422,'请为同册叶子章节使用不同标题：'+n.目录名称);titles.add(n.目录名称)}validate(n.children??[],titles,depth+1)});
+   const validate=(nodes:EditNode[],titles:Set<string>,depth=1)=>nodes.forEach(n=>{if(!n.目录名称.trim())throw new ApiError(422,'章节标题不能为空');if(depth>5)throw new ApiError(422,'目录最多支持五层');if(!n.children?.length){if(titles.has(identity(n)))throw new ApiError(422,'章节标识重复，请重新添加章节：'+n.目录名称);titles.add(identity(n))}validate(n.children??[],titles,depth+1)});
    draft.response_documents?.forEach(doc=>validate(doc.directory??[],new Set()));
    const content=JSON.parse(JSON.stringify(draft,(key,value)=>key==='_id'?undefined:value));
-   const renamed_sections=docs.flatMap(doc=>allNodes(doc.directory??[]).flatMap(n=>{const original=originals.current.get(n._id!);return original&&original.title!==n.目录名称?[{volume:original.volume,from_title:original.title,to_title:n.目录名称}]:[]}));
+   const renamed_sections=docs.flatMap(doc=>allNodes(doc.directory??[]).flatMap(n=>{const original=originals.current.get(n._id!);return original&&original.title!==identity(n)?[{volume:original.volume,from_title:original.title,to_title:identity(n)}]:[]}));
    await request(`/artifacts/${value.artifact_id}/content`,json('PUT',{content,base_content_seq:base,force,renamed_sections}));
    setDraft(null);setConflict(false);setSaved(true);clearNotice(tid+':directory-save');await onSaved();
   }catch(e){const changed=e instanceof ApiError&&e.status===409&&e.message.includes('内容已被其他修改');if(changed)setConflict(true);reportError(e,{id:tid+':directory-save',scope:tid,title:'目录保存未完成',retry:()=>saveCurrent.current(force),retryLabel:'重试保存',message:changed?'目录已在另一处更新，本次草稿已保留。请选择采用哪个版本。':undefined})}
@@ -45,9 +47,9 @@ export function DirectoryPanel({tid,value,onSaved,onSelect,locked=false,selected
   if(!action)return;
   mutate(d=>{
    const a=action.id?node(d,action.id):null;
-   if(action.kind==='rename'&&a)a.list[a.index].目录名称=title.trim();
+   if(action.kind==='rename'&&a){const n=a.list[a.index],newTitle=title.trim();if(!n.章节标识&&allNodes(d.response_documents?.[action.docIndex]?.directory??[]).some(other=>other!==n&&identity(other)===newTitle))n.章节标识=newIdentity(newTitle);n.目录名称=newTitle;}
    if(action.kind==='add'){
-    const fresh:EditNode={目录名称:title.trim(),level:a?a.list[a.index].level+1:1,children:[],来源:[],理由来源:[],交付形态:'正文编写',节点概述:'',_id:crypto.randomUUID()};
+    const fresh:EditNode={目录名称:title.trim(),章节标识:newIdentity(title.trim()),level:a?a.list[a.index].level+1:1,children:[],依据:'',交付形态:'正文编写',节点概述:'',_id:crypto.randomUUID()};
     (a?(a.list[a.index].children??=[]):(d.response_documents![action.docIndex].directory??=[])).push(fresh);
    }
    if(action.kind==='move'&&action.id)moveTo(d.response_documents??[],action.id,parent||null);
@@ -55,9 +57,9 @@ export function DirectoryPanel({tid,value,onSaved,onSelect,locked=false,selected
  };
  const tree=(nodes:NumberedNode[],volume:string,docIndex:number,depth=0):React.ReactNode=>nodes.map(({node:n,prefix,children},i)=>{
   const branchKey=volume+':'+prefix+':'+n.目录名称;
-  const id=n._id!,address=draft?node(draft,id):null,status=statuses?.find(s=>s.volume===volume&&s.title===n.目录名称)?.status;
+  const id=n._id!,address=draft?node(draft,id):null,status=statuses?.find(s=>s.volume===volume&&s.title===identity(n))?.status;
   return <div className="directory-node" key={n._id??depth+':'+i+':'+n.目录名称}>
-   <div className="directory-line">{children.length?<button className="directory-toggle" aria-label={(collapsed.has(branchKey)?'展开':'收起')+n.目录名称} aria-expanded={!collapsed.has(branchKey)} onClick={()=>setCollapsed(current=>{const next=new Set(current);next.has(branchKey)?next.delete(branchKey):next.add(branchKey);return next})}>{collapsed.has(branchKey)?'›':'⌄'}</button>:null}<span className="directory-number">{prefix}</span><button className="directory-title" data-active={selected?.volume===volume&&selected?.title===n.目录名称} onClick={()=>{if(!children.length||status)onSelect(volume,n.目录名称)}}>{businessText(n.目录名称)}</button>
+   <div className="directory-line">{children.length?<button className="directory-toggle" aria-label={(collapsed.has(branchKey)?'展开':'收起')+n.目录名称} aria-expanded={!collapsed.has(branchKey)} onClick={()=>setCollapsed(current=>{const next=new Set(current);next.has(branchKey)?next.delete(branchKey):next.add(branchKey);return next})}>{collapsed.has(branchKey)?'›':'⌄'}</button>:null}<span className="directory-number">{prefix}</span><button className="directory-title" data-active={selected?.volume===volume&&selected?.title===identity(n)} onClick={()=>{if(!children.length||status)onSelect(volume,identity(n))}}>{displayText(n.目录名称)}</button>
     {n.交付形态?<span className="directory-kind">{n.交付形态}</span>:null}
     {(!children.length||status)&&statuses?<span className="directory-file-state" data-state={status}>{n.目录名称==='目录'?'合册生成':status?stateLabels[status]:''}</span>:null}
     {draft?<div className="directory-row-actions">
@@ -73,17 +75,17 @@ export function DirectoryPanel({tid,value,onSaved,onSelect,locked=false,selected
      </div>:null}
     </div>:null}
    </div>
-   {n.节点概述?<p className="directory-summary">{businessText(n.节点概述)}</p>:null}
+   {n.节点概述?<p className="directory-summary">{displayText(n.节点概述)}</p>:null}
    {children.length&&!collapsed.has(branchKey)?<div className="directory-children">{tree(children,volume,docIndex,depth+1)}</div>:null}
   </div>;
  });
  return <section className="directory-panel">
   <div className="document-toolbar"><strong>投标目录</strong><span role="status">{busy?'保存中…':dirty?'未保存':saved?'已保存':''}</span><span className="bp-spacer"/>
-   {draft?<><button className="bp-btn" disabled={disabled} onClick={()=>dirty?setLeaving(true):setDraft(null)}>取消</button><button className="bp-btn" disabled={disabled} onClick={()=>void save()}>保存目录</button></>:<button className="bp-btn" disabled={disabled} onClick={()=>{setBase(value.content_seq);setInitial(signature(value.content));setSaved(false);setMenu(null);const next=editable(value.content);originals.current=new Map((next.response_documents??[]).flatMap(doc=>allNodes(doc.directory??[]).map(n=>[n._id!,{volume:doc.name?.trim()||'主册',title:n.目录名称}] as const)));setDraft(next)}}>编辑目录</button>}
+   {draft?<><button className="bp-btn" disabled={disabled} onClick={()=>dirty?setLeaving(true):setDraft(null)}>取消</button><button className="bp-btn" disabled={disabled} onClick={()=>void save()}>保存目录</button></>:<button className="bp-btn" disabled={disabled} onClick={()=>{setBase(value.content_seq);setInitial(signature(value.content));setSaved(false);setMenu(null);const next=editable(value.content);originals.current=new Map((next.response_documents??[]).flatMap(doc=>allNodes(doc.directory??[]).map(n=>[n._id!,{volume:doc.name?.trim()||'主册',title:identity(n)}] as const)));setDraft(next)}}>编辑目录</button>}
   </div>
   <div className="directory-docs">{docs.map((doc,index)=><div className="directory-volume" key={index}>
-   {docs.length>1?<p className="directory-book-name">{businessText(doc.name??'响应文件')}</p>:null}
-   {doc.scope?<details className="directory-scope"><summary>编制说明</summary><p>{businessText(doc.scope)}</p></details>:null}
+   {docs.length>1?<p className="directory-book-name">{displayText(doc.name??'响应文件')}</p>:null}
+   {doc.scope?<details className="directory-scope"><summary>编制说明</summary><p>{displayText(doc.scope)}</p></details>:null}
    {tree(numberTree(doc.directory??[],data.numbering??'decimal'),doc.name?.trim()||'主册',index)}
    {draft?<button className="bp-btn directory-add" disabled={disabled} onClick={()=>openAction('add',index)}>+ 添加一级目录</button>:null}
   </div>)}</div>

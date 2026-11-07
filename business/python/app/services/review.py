@@ -4,11 +4,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from .. import artifact_store, document, runctx
 from ..parse import write_atomic
-from . import page_flow, review_method
+from . import page_flow
 from .errors import BusinessError
-from .review_schema import Report
-
-CATEGORIES = review_method.CATEGORIES
 
 def _root(tid):
     return artifact_store.work_dir(tid) / 'review'
@@ -68,7 +65,7 @@ def basis(tid):
     context = {'sources': sources, 'selection': {k: selected[k] for k in ('main', 'supplements')}, 'review_input': config, 'body': body,
                'directory': page_flow.directory(tid) if config['mode'] == 'platform' else None,
                'analysis': {p.name: page_flow.file_hash(p) for p in (root / 'analysis').glob('*.md')},
-               'review_method': review_method.method_version()}
+               'review_method': page_flow.digest({'service': page_flow.file_hash(Path(__file__)), 'markdown':page_flow.file_hash(Path(__file__).with_name('report_markdown.py')), 'skill': page_flow.file_hash(Path(__file__).parent.parent / 'skills/tender-review/SKILL.md')})}
     if config['mode'] == 'platform':
         context.update(planning={p.name: page_flow.file_hash(p) for p in (root / 'body').glob('*.md')},
                        planning_state=build_state(tid), assets=asset_basis(tid, ['guide', 'promises', *body]),
@@ -96,8 +93,9 @@ def documents(tid):
         meta = d['parse_dir'] / (d['name'] + '.meta.json')
         if not md.is_file() or not meta.is_file() or json.loads(meta.read_text())['sha256'] != d['sha256']:
             raise BusinessError(422, '审查文件尚未完整解析：' + d['name'])
-        with md.open() as stream:
-            lines = sum(len(line.splitlines()) for line in stream)
+        from ..source_lines import iter_source_lines
+        with md.open(encoding='utf-8', newline='') as stream:
+            lines = sum(1 for _ in iter_source_lines(stream))
         from .review_annotations import descriptor
         result.append({k: d[k] for k in ('id', 'name', 'kind', 'sha256')} | {'path': str(md), 'outline_path': str(d['parse_dir'] / (d['name'] + '.outline.json')), 'lines': lines,
             'annotations': descriptor(d)})
@@ -114,102 +112,12 @@ def prepared_documents(tid):
     return {'documents': docs, 'annotation_evidence': [d | {'text': source_excerpt(d['path'], 1, d['lines'])}
             for doc in docs if (d := doc['annotations']) is not None]}
 
-def review_basis(tid, validate=False):
-    docs = documents(tid)
-    mode = selection(tid)['mode']
-    if not validate:
-        return review_method.analysis_context(tid, docs, mode)
-    return review_method.analysis_catalog(tid, docs, mode)
-
 def source_excerpt(path, start, end):
-    from itertools import chain, islice
-    with Path(path).open() as stream:
-        lines = chain.from_iterable(line.splitlines() for line in stream)
-        return '\n'.join(islice(lines, start - 1, end))
+    from itertools import islice
+    from ..source_lines import iter_source_lines
+    with Path(path).open(encoding='utf-8', newline='') as stream:
+        return '\n'.join(islice(iter_source_lines(stream), start - 1, end))
 
-
-def evidence_segments(evidence):
-    """Keep the entire original interval within the existing 101-line card limit."""
-    return [{'document_id': evidence['document_id'], 'start': start, 'end': min(start + 100, evidence['end'])}
-            for start in range(evidence['start'], evidence['end'] + 1, 101)]
-
-
-def resolve_evidence(docs, tender, bid, basis_tender):
-    """Resolve explicit citations; preserve every catalog source without guessing context."""
-    from .review_schema import Evidence
-    result = {}
-    covered = {}
-    for kind, items in (('tender', tender), ('bid', bid)):
-        result[kind] = []
-        for item in items:
-            e = Evidence.model_validate(item).model_dump()
-            d = docs.get(e['document_id'])
-            if not d or d['kind'] != kind or not 1 <= e['start'] <= e['end'] <= d['lines'] or e['end'] - e['start'] > 100:
-                raise ValueError('证据角色或范围无效；单段引用不超过101行')
-            if kind == 'tender':
-                covered.setdefault(e['document_id'], set()).update(range(e['start'], e['end'] + 1))
-            result[kind].append(e | {'quote': source_excerpt(d['path'], e['start'], e['end'])}
-                                | ({'evidence_type': 'annotation', 'parent_document_id': d['parent_document_id']} if d.get('evidence_type') == 'annotation' else {}))
-    for base in basis_tender:
-        if not set(range(base['start'], base['end'] + 1)) <= covered.get(base['document_id'], set()):
-            raise ValueError('招标引用必须保留完整要点依据；请保留或补充实际引用：' + json.dumps(evidence_segments(base), ensure_ascii=False))
-    return result
-
-
-def compile_report(tid, value):
-    report = Report.model_validate(value)
-    docs = evidence_documents(tid)
-    basis = review_basis(tid, True)
-    catalog = {r['id']: r for r in basis['catalog']}
-    ids = [r.basis_id for r in report.requirements]
-    if len(set(ids)) != len(ids) or set(ids) != set(catalog):
-        raise ValueError('必须逐项核查已校验的招标要点，不能遗漏或增加要求。缺少：' + '、'.join(set(catalog) - set(ids)) + '；未知：' + '、'.join(set(ids) - set(catalog)))
-    if len({i.id for i in report.issues}) != len(report.issues):
-        raise ValueError('问题编号必须唯一')
-    errors = []
-    compiled = report.model_dump()
-    for req in compiled['requirements']:
-        key = req.pop('basis_id')
-        cited = resolve_evidence(docs, req['tender'], req['bid'], catalog[key]['tender'])
-        req.update(catalog[key])
-        req.update(cited)
-        if review_method.information_only(req) != (req['status'] == 'informational'):
-            errors.append(key + '：背景信息与投标响应状态不一致')
-        if req['status'] == 'informational' and (req['bid'] or any(i.requirement_id == key for i in report.issues)):
-            errors.append(key + '：背景信息不得套用无关投标引用或问题')
-        if req['status'] in ('responded', 'conflict') and not req['bid']:
-            errors.append(key + '：已响应或冲突必须提供投标证据')
-        if req['status'] in ('responded', 'conflict') and all(e.get('evidence_type') == 'annotation' for e in req['bid']):
-            errors.append(key + '：Word批注不能代替已印入正文的响应或承诺')
-        if req['status'] in ('missing', 'conflict') and not any(i.requirement_id == key for i in report.issues):
-            errors.append(key + '：缺失或冲突必须关联问题')
-    for issue in report.issues:
-        if issue.requirement_id not in catalog:
-            errors.append('问题必须关联招标要点：' + issue.requirement_id)
-    if errors:
-        raise ValueError('\n'.join(errors))
-    compiled['coverage'] = basis['coverage']
-    checks = review_method.original_checks(tid, inputs(tid), selection(tid)['mode'])
-    compiled['document_issues'] = review_method.check_issues(checks)
-    compiled['check_notes'] = [{'name': c['name'], 'notes': c.get('notes', []) if 'notes' in c else [c['detail']]}
-                               for c in checks if c.get('notes') or c['status'] == 'not_applicable']
-    all_issues = compiled['issues'] + compiled['document_issues']
-    labels = [('disqualification', '可能废标'), ('scoring', '评分失分风险'), ('confirmation', '需确认'), ('suggestion', '建议修改')]
-    counts = '、'.join(f'{label} {sum(i["risk_type"] == key for i in all_issues)} 条' for key, label in labels)
-    compiled['summary_items'] = [
-        f'本轮已逐项核查 {len(compiled["requirements"])} 项招标要点，涵盖' + '、'.join(c['category'] for c in compiled['coverage']) + '。',
-        f'本次形成 {len(all_issues)} 条审查意见：{counts}。' if all_issues else '本次已核查范围内未发现问题；未覆盖事项及待人工核验内容见下方说明。',
-    ]
-    return compiled
-
-def validate_saved_report(tid, value):
-    refs = {'issues': value['issues'], 'limitations': value['limitations'],
-            'requirements': [{'basis_id': r['id'], 'status': r['status'],
-                **{kind: [{k: e[k] for k in ('document_id', 'start', 'end')} for e in r[kind]] for kind in ('tender', 'bid')}} for r in value['requirements']]}
-    compiled = compile_report(tid, refs)
-    if compiled != value:
-        raise ValueError('已保存报告与招标要点或原文不一致，请重新审核')
-    return compiled
 
 def _record(tid):
     from ..config import data_dir
@@ -217,90 +125,85 @@ def _record(tid):
     records = [json.loads(p.read_text()) for p in paths.glob('*.json') if p.name != 'latest.json']
     return max((r for r in records if r['kind'] == 'review'), key=lambda r: r['created_at'], default=None)
 
-def _report_path(tid, session):
-    if not session or Path(session).name != session:
-        raise ValueError('审查会话编号无效')
-    return _root(tid) / 'runs' / (session + '-' + str(_record(tid)['created_at']) + '.json')
 
-def save_report(tid, session, value):
+def _paths(tid, action_id):
+    if not action_id or Path(action_id).name != action_id:
+        raise ValueError('审查执行编号无效')
+    root = _root(tid) / 'runs'
+    return root / (action_id[:16] + '.md'), root / (action_id + '.json')
+
+
+def save(tid, session, report):
+    record = _record(tid)
+    if not record or record['session_id'] != session or record.get('stopped_at') or record.get('end_seq') is not None or record['input_version'] != basis(tid):
+        raise BusinessError(409, '当前审查执行或文件版本已变化，未写入报告')
+    from .report_markdown import render
+    markdown, binding = render(report,task_id=tid,action_id=record['action_id'],mode='review')
+    path, _ = _paths(tid, record['action_id'])
+    from .source_evidence import publish
+    publish(tid,path.relative_to(artifact_store.work_dir(tid)).as_posix(),markdown,binding)
+    return {'ok': True, 'path': str(path.relative_to(artifact_store.task_dir(tid)))}
+
+
+def finish(tid, session):
     record = _record(tid)
     if not record or record['session_id'] != session or record.get('stopped_at') or record['input_version'] != basis(tid):
         raise BusinessError(409, '审查执行或文件版本已变化，报告未保存')
-    report = compile_report(tid, value)
-    if selection(tid)['mode'] == 'platform':
-        from .build_state import sections
-        missing = [s['title'] for s in sections(tid) if not (artifact_store.work_dir(tid) / s['path']).is_file()]
-        if missing:
-            report['limitations'].append('当前平台目录尚有未生成章节：' + '、'.join(missing) + '；本次只核查现有正文。')
-    envelope = {'session_id': session, 'input_version': record['input_version'], 'completed': False, 'created_at': datetime.now(timezone.utc).isoformat(), 'documents': list(evidence_documents(tid).values()), 'report': report, 'decisions': {}, 'method': {'name': '标书审查', 'source_commit': review_method.SOURCE_COMMIT, 'version': review_method.method_version()}, 'analysis': review_basis(tid, True), 'checks': review_method.original_checks(tid, inputs(tid), selection(tid)['mode'])}
-    write_atomic(_report_path(tid, session), json.dumps(envelope, ensure_ascii=False))
-    return {'saved': True, 'requirements': len(report['requirements']), 'issues': len(report['issues']) + len(report['document_issues'])}
-
-def finish(tid, session):
-    path = _report_path(tid, session)
-    if not path.is_file():
-        raise ValueError('本轮未生成有效审查报告')
-    report = json.loads(path.read_text())
-    if report['input_version'] != basis(tid):
-        raise ValueError('审查文件版本已变化，请重新审核')
-    from . import review_batches
-    rows = review_batches.completed(tid, session)
-    if report.get('audit') != review_batches.audit_view(rows, len(review_batches.read(tid, session)[0]['batches'])):
-        raise ValueError('报告说明或原文限定与已保存批次不一致')
-    expected_issues = [p | {'id': f'{r["id"]}:issue:{n + 1}', 'requirement_id': r['id']} for r in rows for n, p in enumerate(r['problems'])]
-    if report['report']['issues'] != expected_issues:
-        raise ValueError('报告问题与已保存批次不一致')
-    def citations(rows):
-        return [{'basis_id': r['id'], 'status': r['status'], **{kind: [{k: e[k] for k in ('document_id', 'start', 'end')} for e in r[kind]] for kind in ('tender', 'bid')}} for r in rows]
-    expected, actual = citations(rows), citations(report['report']['requirements'])
-    if actual != expected:
-        raise ValueError('报告结论与已保存批次不一致')
-    validate_saved_report(tid, report['report'])
-    report['completed'] = True
-    write_atomic(path, json.dumps(report, ensure_ascii=False))
+    path, meta = _paths(tid, record['action_id'])
+    if not path.is_file() or not path.read_text(encoding='utf-8').strip():
+        raise ValueError('本轮未生成审查 Markdown 报告')
+    from .report_markdown import for_task
+    if path.read_text() != for_task(tid, 'review', path.read_text()):
+        raise BusinessError(422, '最终审查MD未遵守表格在前、文字在后的统一标准')
+    docs = list(evidence_documents(tid).values())
+    for doc in docs:
+        doc['parse_sha256'] = page_flow.file_hash(Path(doc['path']))
+    value = {'session_id': session, 'action_id': record['action_id'], 'input_version': record['input_version'],
+             'created_at': datetime.now(timezone.utc).isoformat(), 'completed': True,
+             'report_hash': page_flow.file_hash(path), 'documents': docs}
+    from .source_evidence import validate_markdown
+    value['references']=validate_markdown(tid,path.read_text(),'review',record['action_id'],path.relative_to(artifact_store.work_dir(tid)).as_posix())
+    from .source_evidence import bound_document
+    value['evidence_bindings']=bound_document(tid,path.relative_to(artifact_store.work_dir(tid)).as_posix(),path.read_text())['cells']
+    write_atomic(meta, json.dumps(value, ensure_ascii=False))
     return {'ok': True}
 
-def list_state(tid):
-    if not _record(tid):
-        return {'status': 'unreviewed', 'mode': selection(tid)['mode']}
-    value = snapshot(tid)
-    return {k: value[k] for k in ('status', 'mode')}
+
+def evidence(task_id: str, action_id: str, reference_id: str):
+    page_flow.require_task(task_id)
+    path, meta = _paths(task_id, action_id)
+    if not meta.is_file() or not path.is_file():
+        raise BusinessError(404, '审查报告不存在')
+    report = json.loads(meta.read_text())
+    if not report.get('completed') or report['report_hash'] != page_flow.file_hash(path) or report['input_version'] != basis(task_id):
+        raise BusinessError(409, '审查报告或文件版本已变化，请重新审核后查看依据')
+    if reference_id not in report.get('references',[]):raise BusinessError(422,'依据不属于本轮报告')
+    from .source_evidence import excerpt
+    return excerpt(task_id,reference_id,'review')
+
 
 def snapshot(tid):
     config = selection(tid)
     current = basis(tid)
     record = _record(tid)
     envelope = None
-    if record:
-        path = _report_path(tid, record['session_id'])
-        if path.is_file():
-            envelope = json.loads(path.read_text())
     status = 'unreviewed'
     if record:
+        path, meta = _paths(tid, record['action_id'])
+        if meta.is_file() and path.is_file():
+            envelope = json.loads(meta.read_text(encoding='utf-8'))
+            if envelope.get('completed') and envelope.get('report_hash') == page_flow.file_hash(path):
+                envelope['markdown'] = path.read_text(encoding='utf-8')
+            else:
+                envelope = None
         status = 'running' if not record.get('finished_state') else record['finished_state']
         if record.get('stopped_at'): status = 'stopped'
         if record.get('finished_state') == 'completed':
-            status = 'reviewed' if envelope and envelope['completed'] else 'failed'
+            status = 'reviewed' if envelope else 'failed'
         if status == 'reviewed' and envelope['input_version'] != current: status = 'stale'
-    if envelope and envelope.get('method', {}).get('version') != review_method.method_version():
-        envelope = None
-    elif envelope and status == 'reviewed':
-        adir = artifact_store.work_dir(tid) / ('analysis' if envelope['analysis']['reused_platform_analysis'] else 'review/analysis')
-        version = page_flow.digest({k: page_flow.file_hash(adir / (k + '.md')) if (adir / (k + '.md')).is_file() else None for k in review_method.LABELS})
-        if version != envelope['analysis']['analysis_version']: status = 'stale'
-    return {'method': {'name': '标书审查', 'source_commit': review_method.SOURCE_COMMIT, 'version': review_method.method_version()}, 'mode': config['mode'], 'bids': config['bids'], 'status': status, 'input_version': current, 'report': envelope if envelope and envelope['completed'] else None}
+    return {'mode': config['mode'], 'bids': config['bids'], 'status': status, 'input_version': current, 'report': envelope}
 
-def decide(tid, session, issue_id, status, note):
-    from .edit_guard import require_idle
-    require_idle(tid)
-    state = snapshot(tid)
-    report = state['report']
-    if state['status'] != 'reviewed' or not report or report['session_id'] != session:
-        raise BusinessError(409, '当前报告已变化，请重新审核或读取最新报告')
-    if status not in ('pending', 'confirmed', 'fixed', 'ignored') or not isinstance(note, str) or len(note) > 4000:
-        raise BusinessError(422, '处理状态或备注无效')
-    if not any(i['id'] == issue_id for i in [*report['report']['issues'], *report['report']['document_issues']]):
-        raise BusinessError(422, '问题不属于当前报告')
-    report['decisions'][issue_id] = {'status': status, 'note': note, 'updated_at': datetime.now(timezone.utc).isoformat()}
-    write_atomic(_report_path(tid, session), json.dumps(report, ensure_ascii=False))
-    return {'ok': True}
+
+def list_state(tid):
+    value = snapshot(tid)
+    return {k: value[k] for k in ('status', 'mode')}

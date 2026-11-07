@@ -44,7 +44,7 @@ export function TenderList({mode,onOpen}:{mode:ListMode;onOpen:(id:string,target
     present=new Uint8Array(local).every((v,i)=>v===new Uint8Array(remote)[i]);
    }
    if(!present){const data=new FormData();data.append('file',file);await request(`/files?task_id=${encodeURIComponent(task.id)}`,{method:'POST',body:data})}
-   clearNotice(noticeId);uploadAttempt.current=null;await load();if(active.current)onOpen(task.id,mode);
+   clearNotice(noticeId);uploadAttempt.current=null;try{await request(`/page-flow/${task.id}/discover`,json('POST',{}));clearNotice(task.id+':discovery')}catch(e){reportError(e,{id:task.id+':discovery',scope:task.id,title:'文件已上传，采购包识别未启动'})}await load();if(active.current)onOpen(task.id,'analysis');
   }catch(e){reportError(e,{id:valid&&attempt?'upload:'+attempt.requestId:'upload-validation',scope:'list',title:file.name+'上传未完成',retry:valid&&attempt?()=>retryUpload?.(attempt!):undefined,retryLabel:'重新上传'});await load()}
   finally{lock.current=false;setBusy(false)}
  };

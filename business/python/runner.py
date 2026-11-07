@@ -6,7 +6,7 @@ request=json.load(sys.stdin);os.environ['DATA_DIR']=request['data_root']
 from app import db,artifact_store,runctx,task_stage
 from app.file_lock import file_lock
 from app.services.errors import BusinessError,FileDownload,IncomingFile,Response
-from app.services import page_flow, build_state, review, review_batches
+from app.services import page_flow, build_state, review
 from app.tools import TOOLS
 from app import document
 from app.work_paths import normalize_work_path
@@ -28,7 +28,8 @@ def schemas():
 def state(tid):
     task=page_flow.require_task(tid);d=page_flow.directory(tid);work=artifact_store.work_dir(tid)
     versions=page_flow.input_versions(tid)
-    return {'task':task_stage.enrich([task])[0],'files':page_flow.files(tid),'directory':d,'source_selection':page_flow.source_selection(tid),'body_files':[p.relative_to(work).as_posix() for p in work.joinpath('body').rglob('*.docx')], **build_state.snapshot(tid,versions), 'bidder':__import__('app.services.bidder',fromlist=['status']).status(tid), 'review':review.snapshot(tid), 'input_versions':versions}
+    from app.services import lots
+    return {'task':task_stage.enrich([task])[0],'lot':lots.info(tid),'lot_candidates':lots.candidates(tid),'lot_selection':lots.selection(tid),'files':page_flow.files(tid),'directory':d,'source_selection':page_flow.source_selection(tid),'body_files':[p.relative_to(work).as_posix() for p in work.joinpath('body').rglob('*.docx')], **build_state.snapshot(tid,versions), 'bidder':__import__('app.services.bidder',fromlist=['status']).status(tid), 'review':review.snapshot(tid), 'input_versions':versions}
 
 def tool_context():
     runctx.set_run(request.get('session_id',''),request.get('call_id',''),request.get('task_id'))
@@ -46,13 +47,11 @@ async def dispatch():
         from app.services.source_usage import record_read
         record_read(args['task_id'],args['session_id'],args['source']);return {'ok':True}
     if op=='schemas':return schemas()
-    if op in ('outline_begin','outline_dispatch','outline_check','outline_status'):
+    if op in ('outline_begin','outline_status'):
         from app.services import outline_contract
         tid=args['task_id']
         if op=='outline_begin':return outline_contract.begin(tid,args['action_id'])
-        if op=='outline_dispatch':return outline_contract.dispatch(tid,args['name'])
-        if op=='outline_status':return outline_contract.status(tid,args['action_id'])
-        return outline_contract.check(tid,args.get('volume',''),child_completed=args.get('child_completed',False))
+        return outline_contract.status(tid,args['action_id'])
     if op=='routes':return ROUTES
     if op=='asset_access':
         from app.company_store import require_asset_path
@@ -63,17 +62,61 @@ async def dispatch():
         return snapshot_for_task(args['task_id'])
     if op=='review_prepare':return review.prepare(args['task_id'])
     if op=='review_documents':return review.prepared_documents(args['task_id'])
-    if op=='review_progress':
-        if not review_batches.path(args['task_id'],args['session_id']).is_file():return {'accepted':0,'batches':0,'total_batches':0}
-        value,groups=review_batches.read(args['task_id'],args['session_id'])
-        return {'accepted':sum(len(b['comparisons']) for b in value['batches']),'batches':len(value['batches']),'total_batches':len(groups)}
-    if op=='review_accept_batch':return review_batches.accept(args['task_id'],args['session_id'],args['candidate'])
+    if op=='review_evidence_index':return list(review.evidence_documents(args['task_id']).values())
+    if op=='review_save':
+        from app.services.report_markdown import model_markdown
+        return review.save(args['task_id'],args['session_id'],model_markdown(args['content_md'],'review'))
+    if op=='select_evidence':
+        from app.services.source_evidence import select
+        return select(args['task_id'],args['session_id'],args['selections'])
+    if op=='source_documents':
+        from app.services.source_evidence import selected_documents
+        return selected_documents(args['task_id'],args['session_id'])
     if op=='review_finish':return review.finish(args['task_id'],args['session_id'])
+    if op=='report_markdown':
+        from app.services.report_markdown import for_task
+        return {'content':for_task(args['task_id'],args['kind'],args['content'],args.get('action_id'))}
+    if op=='analysis_markdown_status':
+        from app.services.report_markdown import analysis_status
+        return analysis_status(args['task_id'])
     if op=='review_input':return review.set_input(args['task_id'],args['bids'])
-    if op=='review_decide':return review.decide(args['task_id'],args['session_id'],args['issue_id'],args['status'],args['note'])
     if op=='analysis_source_version':return page_flow.analysis_source_version(args['task_id'])
+    if op=='lot_analysis_status':
+        from app.services import lot_analysis
+        return lot_analysis.status(args['task_id'])
+    if op=='single_preparation_answers':
+        from app.services.preparation_answers import receive
+        receive(args['task_id'],args['questions'],args['batches'],args['session_id'])
+        return {'ok':True}
+    if op in ('lot_inputs_status','lot_inputs_require','lot_inputs_answer'):
+        from app.services import lot_inputs
+        if op=='lot_inputs_status':return lot_inputs.status(args['task_id'])
+        if op=='lot_inputs_require':lot_inputs.require(args['task_id'])
+        else:lot_inputs.answer(args['task_id'],args['action_id'],args['batches'])
+        return {'ok':True}
+    if op in ('analysis_scan','analysis_scan_status'):
+        from app.services import analysis_scan
+        page_flow.require_task(args['task_id'])
+        return (analysis_scan.scan if op=='analysis_scan' else analysis_scan.status)(args['task_id'],args['action_id'])
     if op=='state':return state(args['task_id'])
-    if op=='tasks':return {'tasks':task_stage.enrich(db.list_tasks())}
+    if op=='tasks':
+        from app.services import lots
+        return {'tasks':task_stage.enrich([task for task in db.list_tasks() if not lots.metadata(task['id'])])}
+    if op=='lots_list':
+        from app.services import lots
+        return {'lots': lots.list_lots(args['task_id']), 'version': lots.snapshot_version(args['task_id']), 'selection': lots.selection(args['task_id']), 'candidates': lots.candidates(args['task_id'])}
+    if op=='lots_select':
+        from app.services import lots
+        return lots.select(args['task_id'], args['labels'], args['version'], args['request_id'], args.get('options'))
+    if op=='lots_confirm_none':
+        from app.services import lots
+        return lots.confirm_none(args['task_id'], args['version'])
+    if op=='lots_refresh':
+        from app.services import lots
+        return lots.refresh(args['task_id'], args['child_id'], args['version'])
+    if op=='archive_project':
+        from app.services import lots
+        return lots.archive_project(args['task_id'])
     if op=='create_task':
         import uuid
         tid='t_'+uuid.UUID(args['request_id']).hex;title=args['title'].strip()
@@ -127,6 +170,22 @@ async def dispatch():
         return page_flow.set_sources(args['task_id'],args['main_file'],args['supplements'])
     if op=='tool':
         tool_context()
+        supplied = args.get('parameters', {})
+        if args['name'] == 'edit_docx' and isinstance(supplied, dict) and isinstance(supplied.get('edits'), list):
+            for index, edit in enumerate(supplied['edits']):
+                if not isinstance(edit, dict):
+                    continue
+                action = edit.get('action')
+                if not action:
+                    raise ValueError(f'edits[{index}] 缺少 action：段落使用 insert_after、replace 或 delete；表格使用 replace 或 fill')
+                if action == 'replace' and not edit.get('find'):
+                    raise ValueError(f'edits[{index}] 的 replace 缺少 find；请先读取对应段落或单元格，并填写其中实际存在的原文')
+                if action != 'insert_after' and edit.get('style') is not None:
+                    raise ValueError(f'edits[{index}] 的 {action} 不支持 style；如需修改段落样式，请读取原文后插入指定样式的新段并核对删除原段')
+                if action in ('insert_after', 'fill') and edit.get('find') is not None:
+                    raise ValueError(f'edits[{index}] 的 {action} 不接受 find；删除 find 后再提交')
+                if action == 'fill' and not edit.get('text'):
+                    raise ValueError(f'edits[{index}] 的 fill 只用于写入空单元格且 text 不能为空；替换现有文字请使用 replace 和真实 find')
         parameters = tool_model(args['name']).model_validate(args.get('parameters', {}), strict=True).model_dump()
         consumed_source = None
         if args['name'] in ('docx_source_inject', 'docx_image_insert'):
@@ -135,15 +194,13 @@ async def dispatch():
             if raw and (args['name'] == 'docx_source_inject' or raw.startswith('sources/')):
                 path = artifact_store.sources_dir(request['task_id']) / raw.replace('\\', '/').rsplit('/', 1)[-1]
                 consumed_source = source_usage.access(request['task_id'], path)
-        writes_section = args['name'] in ('docx_section_create', 'docx_section_revise', 'docx_material_inject', 'docx_source_inject', 'docx_image_insert', 'docx_comment_add', 'docx_diagram_insert', 'docx_html_figure')
+        writes_section = args['name'] in ('docx_section_create', 'edit_docx', 'docx_material_inject', 'docx_source_inject', 'docx_image_insert', 'docx_comment_add', 'docx_diagram_insert', 'docx_html_figure')
         if writes_section:
             key = 'path' if 'path' in parameters else 'dest'
             parameters[key] = normalize_work_path(parameters.get(key, ''))
         elif args['name'] == 'validate_body':
             parameters['section'] = normalize_work_path(parameters.get('section', 'body'))
         section_path = parameters.get('path', parameters.get('dest', '')) if writes_section else ''
-        if section_path and not section_path.endswith('.docx'):
-            section_path += '.docx'
         revalidation = None
         if args['name'] == 'validate_body' and parameters['section'].endswith('.docx'):
             from app.services import section_revalidation
@@ -154,10 +211,9 @@ async def dispatch():
                              args['name']=='docx_section_create', lambda: TOOL_MAP[args['name']](**parameters))
         else:
             result = TOOL_MAP[args['name']](**parameters)
-        if args['name'] == 'finish_review_report':
-            # Publish only after the existing complete-batch/report checks pass,
-            # so the same Agent can read its final report before ending its reply.
-            review.finish(request['task_id'], request['session_id'])
+        if args['name'] == 'validate_body' and parameters['section'] == 'body/写作指引.md' and str(result).startswith('[校验通过]'):
+            build_state.record_preparation(request['task_id'], 'guide', request.get('session_id'))
+            result += '\n[写作指引已记录] 当前依据已保存，可以继续整理承诺清单。'
         if args['name'] == 'validate_body' and parameters['section'].endswith('.docx'):
             section = parameters['section']
             if str(result).startswith('[校验通过]'):

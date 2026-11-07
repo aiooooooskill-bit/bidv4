@@ -38,7 +38,7 @@ def fields(element, *, require_closed=True):
     return result
 
 
-def verify(path, rows, has_cover, selected):
+def verify(path, rows, has_cover, selected, has_toc):
     document = Document(path)
     generated = {row['name']:row for row in rows if row['name']}
     unresolved=[row['title'] for row in rows if not row['name']]
@@ -47,8 +47,8 @@ def verify(path, rows, has_cover, selected):
     if len(bookmarks)!=len(starts):
         raise ValueError('Word中存在重名书签，无法安全更新页码')
     body_fields=fields(document.element.body)
-    if sum(bool(re.match(r'\s*TOC\b',f['code'])) for f in body_fields)!=1:
-        raise ValueError('导出文档没有唯一的有效目录域')
+    if sum(bool(re.match(r'\s*TOC\b',f['code'])) for f in body_fields)!=(1 if has_toc else 0):
+        raise ValueError('导出文档的目录域与目录设置不一致')
     actual={}
     for p in document.paragraphs:
         for ref in fields(p._p,require_closed=False):

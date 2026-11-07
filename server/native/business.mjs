@@ -5,11 +5,8 @@ import {resolveDataDirectory} from '../data-location.mjs';
 export const root=fileURLToPath(new URL('../..',import.meta.url));
 export const dataRoot=await resolveDataDirectory(root);
 export function taskPathContext(taskId){
- return ['当前任务绝对路径：'+resolve(dataRoot,'workspace',taskId),
-  '数据根目录：'+dataRoot,
-  '全局工作区绝对路径：'+resolve(dataRoot,'workspace'),
-  '业务技能绝对路径：'+resolve(root,'business/python/app/skills'),
-  '路径约定：read/read_image/write/edit/glob/grep 等普通文件工具使用绝对路径。文档中的 work/…、sources/… 相对当前任务绝对路径；skills/… 相对业务技能绝对路径，去掉 skills/ 后拼接。工具返回的绝对路径直接使用。DOCX 工具的 path/dest、validate_body.section 和 docx_format_rule.evidence_path 使用相对任务 work/ 的路径，不加任务目录或 work/。docx_image_insert.image 使用知识库图源 knowledge/…（相对全局工作区）或本任务来源 sources/…（相对当前任务），不能与普通文件工具路径混用。',
+ return ['当前工作目录是本项目。普通文件工具只用 work/、sources/ 或 skills/ 开头的项目相对路径；不能拼任务编号，也不要复制或拼接绝对路径。skills/ 是本项目的业务技能入口，references/ 应写成 skills/<技能名>/references/…。',
+  'DOCX 工具的 path/dest、validate_body.section 和 docx_format_rule.evidence_path 使用相对任务 work/ 的路径（例如 body/章节.docx），不加 work/。docx_image_insert.image 使用知识库图源 knowledge/…（相对全局工作区）或本任务来源 sources/…（相对当前任务）。',
  ].join('\n');
 }
 export class BusinessError extends Error{constructor(status,message){super(message);this.status=status}}

@@ -7,13 +7,12 @@
 
 export interface EditNode {
   目录名称: string
+  章节标识?: string
   level: number
   children?: EditNode[]
-  来源?: string[]
-  来源位置?: string[]
+  依据?: string
   交付形态?: string
   归位理由?: string
-  理由来源?: string[]
   节点概述?: string
   _id?: string
 }
@@ -24,13 +23,11 @@ export interface EditDoc {
   directory?: EditNode[]
 }
 
-/** tender.directory 编辑态数据形状（查看/编辑共用节点类型；registry/meta 等
+/** tender.directory 编辑态数据形状（查看/编辑共用节点类型；meta 等
  *  非树字段原样保留）。契约模型见 sidecar contracts/tender_directory.py。 */
 export interface DirectoryData {
   response_documents?: EditDoc[]
-  registry?: Record<string, { type?: string; text?: string; 出处?: string }>
   meta?: Record<string, string>
-  lineage_check?: { unused_ids?: string[]; dangling_ids?: string[] }
   warning?: string
   /** 章节编号格式（合册按目录树序自动编号时读取；缺省 decimal=1/1.1/1.1.1） */
   numbering?: 'chapter' | 'decimal' | 'gov' | 'none'

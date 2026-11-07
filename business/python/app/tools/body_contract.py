@@ -1,14 +1,14 @@
 """tender-body 正文阶段的路径与格式契约（check_pipeline / validate_body / SKILL.md 共用真值）。
 
-目录产物（tender.directory）的树节点没有稳定 id——身份就是标题文本；正文文件与
-节点的映射因此按「清洗后的标题」对账（清洗规则在此单一实现，工具与技能文档引用
-同一份约定）。人工编辑器保存时通过明确的改名关系同步正文路径与制作记录；
-模型重构目录后的归集仍须按真实正文核对，不猜测章节身份。
+目录节点以章节标识对应正文；同名或清洗后冲突的标题有独立标识，显示仍用原标题。
+人工编辑器保留标识，并通过明确的改名关系同步正文路径与制作记录；
+模型重构目录后的归集须按真实正文核对，不猜测章节身份。
 """
 from __future__ import annotations
 import json
 import hashlib
 import re
+import unicodedata
 GUIDE_RELPATH = 'body/写作指引.md'
 PROMISE_RELPATH = 'body/关键事实与承诺.md'
 GUIDE_NAME = GUIDE_RELPATH.rsplit('/', 1)[-1]
@@ -31,6 +31,41 @@ def sanitize_name(title: str, limit: int=60) -> str:
     s = re.sub('\\s+', ' ', s).strip()
     s = s.lstrip('.')
     return s[:limit].strip() or '未命名'
+
+def section_identity(node: dict) -> str:
+    return str(node.get('章节标识') or node.get('目录名称') or '').strip()
+
+
+def assign_section_identities(nodes: list[dict]) -> None:
+    """Disambiguate colliding names without changing visible headings."""
+    from collections import Counter
+    entries = []
+    def visit(items, parents=(), positions=()):
+        for index, node in enumerate(items, 1):
+            name = str(node.get('目录名称') or '').strip()
+            path = (*parents, name)
+            order = (*positions, index)
+            entries.append((node, path, order))
+            visit(node.get('children') or [], path, order)
+    visit(nodes)
+    def file_key(value):
+        return unicodedata.normalize('NFC', sanitize_name(value).casefold())
+    counts = Counter(file_key(path[-1]) for _, path, _ in entries)
+    used = set()
+    for node, path, order in entries:
+        title = path[-1]
+        key = file_key(title)
+        if counts[key] > 1:
+            label = ' · '.join(path[:-1]) or '同级章节'
+            suffix = hashlib.sha256(('/'.join(map(str, order))+'\0'+'\0'.join(path)).encode()).hexdigest()[:8]
+            identity = sanitize_name(f'〔{suffix}〕{title[:24]}（{label[:20]}）')
+            node['章节标识'] = identity
+        else:
+            identity = title
+        filename = file_key(identity)
+        if filename in used:
+            raise ValueError('目录章节标识冲突，请调整标题：' + title)
+        used.add(filename)
 
 def volume_key(name: str) -> str:
     """册名用于存储时追加既有片段摘要，避免清洗或截断后互相覆盖。"""
@@ -59,7 +94,7 @@ def iter_leaves(content: dict) -> list[tuple[str, str, str]]:
         for n in _iter_nodes(doc.get('directory') or []):
             if n.get('children'):
                 continue
-            title = str(n.get('目录名称') or '').strip()
+            title = section_identity(n)
             if title:
                 out.append((vol, title, str(n.get('交付形态') or '').strip()))
     return out
@@ -68,10 +103,7 @@ def iter_leaves(content: dict) -> list[tuple[str, str, str]]:
 def body_delivery(node: dict, content: dict) -> str:
     """直接挂接格式模板的节点有自己的内容，不因挂了附件就成为空容器。"""
     mode = str(node.get('交付形态') or '').strip()
-    registry = content.get('registry') or {}
-    own_template = any(registry.get(rid, {}).get('type') == '模板'
-                       for rid in node.get('来源位置') or [])
-    return '模板或附件填充' if own_template and mode in ('', '目录容器') else mode
+    return mode
 
 
 def body_nodes(content: dict, root, owned_paths=()) -> list[tuple[str, str, str]]:
@@ -85,13 +117,11 @@ def body_nodes(content: dict, root, owned_paths=()) -> list[tuple[str, str, str]
         vol = document_name(doc)
         prefix = volume_key(vol) + '/' if multi_volume(content) else ''
         for node in _iter_nodes(doc.get('directory') or []):
-            title = str(node.get('目录名称') or '').strip()
+            title = section_identity(node)
             path = 'body/' + prefix + sanitize_name(title) + '.docx'
             mode = body_delivery(node, content)
             # 普通正文标签常由叶子沿用；增加子项不代表另写一份父正文。
-            own_body = mode == '模板或附件填充' or any(
-                (content.get('registry') or {}).get(rid, {}).get('type') == '模板'
-                for rid in node.get('来源位置') or [])
+            own_body = mode == '模板或附件填充'
             if title and (not node.get('children') or own_body or path in owned_paths or (root / path).is_file()):
                 out.append((vol, title, mode))
     return out

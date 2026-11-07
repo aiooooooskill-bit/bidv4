@@ -1,4 +1,6 @@
 [
+  {"method":"GET","path":"/workbench/review-evidence","module":"review","function":"evidence","status":200},
+  {"method":"GET","path":"/workbench/review-image","module":"workbench","function":"read_review_image","status":200},
   {"method":"PATCH","path":"/tasks/{tid}","module":"projects","function":"rename_project","status":200},
   {"method":"GET","path":"/files/{name}/excel","module":"files","function":"preview_excel","status":200},
   {
@@ -48,6 +50,13 @@
     "path": "/workbench/content",
     "module": "workbench",
     "function": "read_content",
+    "status": 200
+  },
+  {
+    "method": "GET",
+    "path": "/workbench/evidence",
+    "module": "workbench",
+    "function": "read_evidence",
     "status": 200
   },
   {

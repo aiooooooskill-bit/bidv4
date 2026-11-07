@@ -35,6 +35,9 @@ def _require_task(task_id: str) -> None:
 async def upload_file(task_id: str, file: IncomingFile=None, purpose: Literal['source', 'bid']='source', replace_name: str=''):
     _require_task(task_id)
     require_idle(task_id)
+    from .lots import metadata
+    if metadata(task_id) and purpose == 'source':
+        raise BusinessError(403, '标项招标来源为项目解读快照，请在项目中修改')
     raw = file.filename or ''
     name = _clean_name(raw)
     if name is None:
@@ -131,6 +134,11 @@ async def read_file_raw(name: str, task_id: str):
 
 async def delete_file(name: str, task_id: str):
     _require_task(task_id)
+    from .lots import metadata
+    if metadata(task_id):
+        selected = source_selection(task_id)
+        if name in [selected['main'], *[item['file'] for item in selected['supplements']]]:
+            raise BusinessError(403, '标项招标来源为只读快照')
     clean = _clean_name(name)
     if clean is None:
         raise BusinessError(status_code=400, detail='文件名非法')
@@ -146,7 +154,8 @@ async def delete_file(name: str, task_id: str):
         tombstone = files_dir / f'.{clean}.{uuid.uuid4().hex}.removed'
         os.replace(target, tombstone)
         try:
-            set_sources(task_id, '' if selected['main'] == clean else selected['main'], [s['file'] for s in selected['supplements'] if s['file'] != clean])
+            if not metadata(task_id):
+                set_sources(task_id, '' if selected['main'] == clean else selected['main'], [s['file'] for s in selected['supplements'] if s['file'] != clean])
             if clean in review['bids']:
                 write_atomic(artifact_store.work_dir(task_id) / 'review/input.json', json.dumps({**review, 'bids': [n for n in review['bids'] if n != clean]}, ensure_ascii=False))
         except BaseException:

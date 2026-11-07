@@ -1,18 +1,6 @@
-.bp-entry {
-  display: flex; align-items: center; gap: 8px; width: 100%;
-  padding: 6px 10px; border: 0; border-radius: 8px; cursor: pointer;
-  background: transparent; color: var(--dsw-alias-label-secondary, #555);
-  font: inherit; text-align: left;
-}
-.bp-entry:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(0,0,0,.06)); color: var(--dsw-alias-label-primary, #222); }
-.bp-entry[data-active="true"] { background: var(--dsw-alias-interactive-bg-active, rgba(0,0,0,.06)); color: var(--dsw-alias-label-primary, #222); }
-.bp-entry-mark {
-  display: grid; place-items: center; flex: 0 0 24px; width: 24px; height: 24px;
-  border-radius: 6px; background: #152238; color: #fff;
-  font-size: 10px; font-weight: 800; line-height: 1;
-}
+.bp-panel-seat,.bp-panel-host { flex:1; width:100%; height:100%; min-width:0; min-height:0; overflow:hidden; }
 .bp-root {
-  position: absolute; inset: 0 auto 0 0; width: min(100%, 100vw); display: flex; flex-direction: column;
+  position: relative; width: 100%; height: 100%; min-width: 0; min-height: 0; display: flex; flex-direction: column;
   background: var(--bid-color-surface); color: var(--bid-color-text);
   font:var(--bid-font-body)/var(--bid-line-ui) var(--bid-font-sans); overflow: hidden;
 }
@@ -287,3 +275,5 @@ a.bp-btn { text-decoration: none; display: inline-block; line-height: 1.5; }
 .bp-confirm-actions{display:flex;justify-content:flex-end;gap:10px;flex-wrap:wrap}
 .bp-confirm-actions .bp-btn{min-height:36px}
 @media(max-width:480px){.bp-confirm-dialog{padding:20px}.bp-confirm-actions{flex-direction:column-reverse}.bp-confirm-actions .bp-btn{width:100%}}
+
+html[data-platform="darwin"] .bp-top { padding-top: calc(10px + var(--dsh-frame-top-clearance, 0px)); padding-left: max(16px, var(--dsh-frame-leading-clearance, 0px)); }

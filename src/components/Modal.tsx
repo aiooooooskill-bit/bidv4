@@ -1,4 +1,5 @@
 import { useEffect, useRef, type ReactNode } from "react";
+import {useWorkbenchVisible} from "../lib/workbenchVisibility";
 
 const stack: HTMLElement[] = [];
 const focusables = (root: HTMLElement) => [...root.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])')].filter(el=>el.getClientRects().length>0&&!el.closest('[inert]'));
@@ -7,9 +8,9 @@ export function Modal({ open, onClose, children, width, label, role="dialog", pr
   open: boolean; onClose: () => void; children: ReactNode; width?: string;
   label?: string; role?: 'dialog'|'alertdialog'; priority?: boolean;
 }) {
-  const panel=useRef<HTMLDivElement>(null),close=useRef(onClose);close.current=onClose;
+  const panel=useRef<HTMLDivElement>(null),close=useRef(onClose),visible=useWorkbenchVisible();close.current=onClose;
   useEffect(() => {
-    if (!open || !panel.current) return;
+    if (!open || !visible || !panel.current) return;
     const root=panel.current, previous=document.activeElement as HTMLElement|null;
     if(priority)stack.push(root);else{const top=stack.findIndex(el=>el.dataset.feedback==='true');if(top<0)stack.push(root);else stack.splice(top,0,root);}
     const initial=root.querySelector<HTMLElement>('[data-modal-autofocus]')??focusables(root)[0]??root;
@@ -28,10 +29,10 @@ export function Modal({ open, onClose, children, width, label, role="dialog", pr
     window.addEventListener("keydown", onKey,true);document.addEventListener('focusin',onFocus);
     return () => {
       window.removeEventListener("keydown", onKey,true);document.removeEventListener('focusin',onFocus);
-      stack.splice(stack.indexOf(root),1);
+      const index=stack.indexOf(root);if(index>=0)stack.splice(index,1);
       if(previous?.isConnected)previous.focus();
     };
-  }, [open]);
+  }, [open,visible]);
   if (!open) return null;
   return (
     <div className="bp-modal-mask" data-feedback={priority} onClick={()=>{if(stack.at(-1)===panel.current)close.current();}}>

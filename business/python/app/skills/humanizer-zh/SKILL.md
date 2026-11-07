@@ -414,7 +414,7 @@ metadata:
 
 ## 处理流程
 
-1. 先读 `skills/_shared/response-guidelines.md`（用户回复规范），再仔细阅读输入文本
+1. 先用项目相对路径读取 `skills/_shared/response-guidelines.md`（用户回复规范），再仔细阅读输入文本
 2. 识别上述所有模式的实例
 3. 重写每个有问题的部分
 4. 确保修订后的文本：

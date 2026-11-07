@@ -1,6 +1,6 @@
 export const analysisCategories = [
   {key:'basic',name:'基本信息',paths:['structure.md','requirements-submission.md']},
-  {key:'requirements',name:'投标要求',paths:['requirements-business.md','requirements-qualification.md']},
+  {key:'requirements',name:'投标要求',paths:['requirements-qualification.md','requirements-business.md']},
   {key:'score',name:'评分标准',paths:['evaluation.md']},
   {key:'format',name:'格式要求',paths:['requirements-format.md']},
   {key:'invalid',name:'废标条款',paths:['disqualification.md']},

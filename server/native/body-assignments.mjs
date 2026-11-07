@@ -13,6 +13,12 @@ export async function bodyAssignment(tid,childId){
  try{return JSON.parse(await readFile(join(folder(tid),childId+'.json'),'utf8'))}
  catch(error){if(error.code==='ENOENT')return null;throw error}
 }
+export function unverifiedAssignments(sectionPaths,sections,actionId){
+ return sectionPaths.filter(path=>{
+  const section=sections.find(item=>item.path===path);
+  return !section||section.status!=='ready'||!section.validated_action_ids?.includes(actionId);
+ });
+}
 export async function reserveBodyAssignment(ctx,tid,childId,parentId,sectionPaths,signal){
  const record=JSON.parse(await readFile(join(dataRoot,'actions',tid,'latest.json'),'utf8'));
  if(record.session_id!==parentId||record.stopped_at||!['body','revise','build'].includes(record.kind))throw new BusinessError(409,'正文派发必须属于当前制作主线程');

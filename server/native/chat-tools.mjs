@@ -19,11 +19,8 @@ export async function projectStatus(ctx,tid,link){
   documents:[...new Set([...state.files.map(f=>f.path),...(state.body_files??[])])].map(path=>({name:path.split('/').pop(),path,link:link('/api/bidv4/workbench/raw?'+new URLSearchParams({task_id:tid,path}))}))};
 }
 export function reviewSummary(review){
- const envelope=review.report,report=envelope?.completed&&envelope.input_version===review.input_version?envelope.report:null;
- const issues=report?[...report.issues,...report.document_issues]:[];
- return {status:review.status,report_ready:!!report,completed:!!report&&review.status==='reviewed',reviewed_items:report?.requirements.length??0,
-  issue_counts:Object.fromEntries([['disqualification','可能废标'],['scoring','评分失分风险'],['confirmation','需确认'],['suggestion','建议修改']].map(([key,label])=>[label,issues.filter(i=>i.risk_type===key).length])),
-  total_issues:issues.length,summary_items:report?.summary_items??[]};
+ const report=review.report?.completed&&review.report.input_version===review.input_version?review.report:null;
+ return {status:review.status,report_ready:!!report,completed:!!report&&review.status==='reviewed'};
 }
 export function registerChatTools(ctx,link){
  const runtime=ctx.bidBusiness,names=[];
@@ -65,10 +62,11 @@ export function registerChatTools(ctx,link){
  },['task_id','kind'],async(args,exec)=>{
   const tid=args.task_id;await runtime.bindConversation(tid,exec.agent);
   if(runtime.executionOwners.get(tid)?.waitingForIdle&&runtime.executionOwners.get(tid)?.agent===exec.agent)throw new BusinessError(409,'当前阶段仍在本会话执行，请完成当前阶段并结束本轮；不要重复调用run。自动流程会继续后续阶段。');
-  if(args.kind==='full'){
+  if(args.kind==='full'||args.kind==='analyse'){
    if(args.read_only)throw new BusinessError(422,'只读核验使用revise阶段，不能启动完整制作');
-   const state=await runtime.state(tid);
-   const workflow=await runtime.workflows.start(tid,{...args,input_versions:state.input_versions,agent:exec.agent});
+   let state=await runtime.state(tid);
+   if(args.kind==='analyse'&&args.main_file){await runtime.saveSources(tid,{main_file:args.main_file,supplements:args.supplements??[],input_version:state.input_versions.analyse});state=await runtime.state(tid);}
+   const workflow=await runtime.workflows.start(tid,{...args,analysis_only:args.kind==='analyse',input_versions:state.input_versions,agent:exec.agent});
    const record=workflow.state==='running'?(await runtime.latestRecord(tid,workflow.stage))?.record:null;
    return {...await projectStatus(ctx,tid,link),...(record&&record.action_id===workflow.action_id?{instructions:record.prompt}:{})};
   }

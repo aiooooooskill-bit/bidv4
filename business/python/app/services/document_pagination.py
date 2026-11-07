@@ -77,6 +77,12 @@ def insert_toc(doc, anchor, entries):
         elements.append(p._p)
     if rows:
         end=OxmlElement('w:fldChar');end.set(qn('w:fldCharType'),'end');p.add_run()._r.append(end)
+    else:
+        # A volume may have a cover and a directory but no numbered entries.
+        # Keep a real, updateable Word TOC field in that case as well.
+        p = doc.add_paragraph(style='toc 1')
+        field(p, 'TOC \\o "1-3" \\h \\z \\u', '')
+        elements.append(p._p)
     if anchor is not None:
         for e in reversed(elements):anchor.addnext(e)
     else:
@@ -136,7 +142,7 @@ def configure_sections(doc,toc_start,has_cover,selected):
     update.set(qn('w:val'),'true')
 
 
-def finalize(doc,path,rows,has_cover,selected):
+def finalize(doc,path,rows,has_cover,selected,has_toc):
     """校验可更新的Word结构，不伪造分页缓存，也不运行外部排版器。"""
     from .export_validation import verify
     from . import page_references
@@ -145,7 +151,7 @@ def finalize(doc,path,rows,has_cover,selected):
         details = '；'.join('表'+str(r['table']+1)+'第'+str(r['row']+1)+'行：'+r['reason'] for r in unresolved)
         raise ValueError(f'有{len(unresolved)}处资料页码未能建立自动引用，未发布整册；须补齐实际附件及对应关系：'+details)
     doc.save(path)
-    verification = verify(path,rows,has_cover,selected)
+    verification = verify(path,rows,has_cover,selected,has_toc)
     return {'field_update':'on_open','pagination_calculated':False,
             'headings':[{'title':r['title'],'bookmark':r['name']} for r in rows],
             'page_references':[{k:v for k,v in ref.items() if k not in ('first','last')} for ref in references],

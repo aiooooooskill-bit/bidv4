@@ -15,15 +15,14 @@ export function businessDraft(content:string,sourceNames:string[]=[]):DraftField
  const collect=(node:RootContent|TableCell,label:string,evidence=false)=>{
   let start=node.position?.start.offset,end=node.position?.end.offset;if(start===undefined||end===undefined)return;
   if(node.type==='tableCell'){
-   // GFM cell.position 包含分隔管线；子节点位置才是可替换的业务内容。
-   const first=node.children[0],last=node.children.at(-1);
-   if(first&&last){start=first.position!.start.offset!;end=last.position!.end.offset!}
-   else {
-    if(content[start]==='|')start++;
-    if(content[end-1]==='|')end--;
-    while(start<end&&/\s/.test(content[start]))start++;
-    fields.push({start,end:start,value:'',label,table:true});return;
-   }
+   // The original cell span is authoritative. GFM autolinks can synthesize
+   // children without positions, so child offsets cannot delimit editable text.
+   if(content[start]==='|')start++;
+   let slashes=0;for(let i=end-2;i>=start&&content[i]==='\\';i--)slashes++;
+   if(content[end-1]==='|'&&slashes%2===0)end--;
+   while(start<end&&/\s/.test(content[start]))start++;
+   while(end>start&&/\s/.test(content[end-1]))end--;
+   if(start===end){fields.push({start,end,value:'',label,table:true});return}
   }
   const raw=content.slice(start,end);let at=0;const add=(a:number,b:number)=>{const value=raw.slice(a,b);if(value.trim()&&(!evidence||/[\p{L}\p{N}]/u.test(value)))fields.push({start:start!+a,end:start!+b,value,label,table:node.type==='tableCell'})};
   const ranges=[...raw.matchAll(protectedFragments)].map(match=>({start:match.index,end:match.index+match[0].length}));
@@ -36,7 +35,7 @@ export function businessDraft(content:string,sourceNames:string[]=[]):DraftField
  for(const node of tree.children){
   if(node.type==='heading'){
    const title=markdownText(node);if(hidden&&node.depth<=hidden)hidden=0;
-   if(/coverage\s*声明|来源标注|来源登记/.test(title)){hidden=node.depth;continue}heading=title;
+   if(/阅读范围|coverage\s*声明|来源标注|来源登记/.test(title)){hidden=node.depth;continue}heading=title;
   }
   if(hidden||node.type==='html'||node.type==='thematicBreak')continue;
   if(node.type==='table'){

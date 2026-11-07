@@ -1,8 +1,4 @@
-"""旧名残留机械扫描（拷贝修订模式的第一道防线，行业第一大事故=提交稿残留旧
-机构/旧项目名）。纯确定性检查，零 LLM：扫描表按来源分两级（可靠度不同）：
-- 硬级（真旧名，必须替换）：old_names 显式名单 + 来源条目元数据的项目名/客户名
-- 弱级（可能误报）：来源文件名主干（项目名常混通用产品词，如「流程管理」）
-拷整章后必须调用。"""
+"""按需扫描素材中可能存在的旧名称；结果仅作上下文判断提示。"""
 from __future__ import annotations
 from pathlib import Path
 import re
@@ -34,81 +30,64 @@ def _split_stem(file_name: str) -> list[str]:
     stem = Path(file_name).stem
     return [p for p in re.split('[\\s（）()\\-_—【】\\[\\]]+', stem) if p]
 
-def check_name_residue(text: str, source_item_id: str | None=None, old_names: list[str] | None=None) -> str:
-    """扫描文本中残留的旧项目名/旧客户名/旧机构名（整章拷贝修订后必须调用）。
+def check_name_residue(text: str, source_item_id: str | None=None, old_names: list[str] | None=None,
+                       current_names: list[str] | None=None) -> str:
+    """按需扫描可能来自旧素材的名称，所有命中均为提示，由模型结合上下文判断。
 
-    扫描表按来源分两级：硬级 = old_names 显式名单 + 来源条目的项目名/客户名
-    （真旧名，必须替换）；弱级 = 来源文件名主干（可能为通用产品术语，逐条核对）。
-    返回残留位置（行号+上下文）清单；无残留返回通过。
     Args:
-        text: 待检查的正文（拷贝来的章节/段落）
-        source_item_id: 可选，来源条目 id——知识库条目（kb: 前缀，自动取项目名/
-                        客户名入硬级）或素材库文件（mt: 前缀，文件名主干入弱级）
-        old_names: 可选，额外显式名单（旧机构名、旧项目简称等，入硬级）
+        text: 需要核对的正文文本。
+        source_item_id: 可选的知识库或素材库来源，用于获取来源名称或文件名线索。
+        old_names: 从素材中实际识别出的可能旧名称。
+        current_names: 从本项目已确认资料或完整 Markdown 中识别的当前名称；仅精确排除。
     """
     try:
-        hard: list[str] = [n.strip() for n in old_names or [] if isinstance(n, str) and len(n.strip()) >= 2]
-        soft: list[str] = []
+        candidates = [n.strip() for n in old_names or [] if isinstance(n, str) and len(n.strip()) >= 2]
+        filename_names = []
         if source_item_id:
             item = db.kb_get_item(source_item_id)
             file_name = None
             if item:
                 file_name = item['file_name']
                 for code in ('project_name', 'client'):
-                    v = item_meta(item, code)
-                    if v and len(v) >= 2:
-                        hard.append(v)
+                    value = item_meta(item, code)
+                    if isinstance(value, str) and len(value.strip()) >= 2:
+                        candidates.append(value.strip())
             else:
-                mt_file = db.mt_get_file(source_item_id)
-                if mt_file:
-                    file_name = mt_file['file_name']
+                material = db.mt_get_file(source_item_id)
+                if material:
+                    file_name = material['file_name']
             if file_name:
-                soft += [p for p in _split_stem(file_name) if len(p) >= 4]
+                filename_names = [name for name in _split_stem(file_name) if len(name) >= 4]
 
-        # 当前已确认主体不能被模型误传的old_names升级为“必须全部替换”。
-        # 只排除精确相同的当前名称，过期快照及包含当前名的其他旧名称仍扫描。
+        protected = {name.strip() for name in current_names or [] if isinstance(name, str) and name.strip()}
         current = runctx.current_run()
-        protected = set()
         if current and current.task_id:
             from ..services import bidder
             state = bidder.status(current.task_id)
             if state.get('confirmed') and not state.get('stale'):
                 snapshot = state.get('snapshot') or {}
-                protected = {value['name'] for key in ('company', 'signer')
-                             if (value := snapshot.get(key) or {}).get('name')}
-            from ..artifact_store import work_dir
-            from ..services import build_state
-            from ..promises import promise_rows, unconfirmed
-            from .body_contract import PROMISE_NAME
-            promise_path = work_dir(current.task_id) / 'body' / PROMISE_NAME
-            prepared = build_state.read(current.task_id).get('promises')
-            if (promise_path.is_file() and prepared
-                    and prepared == build_state.preparation_stamp(current.task_id, 'promises')):
-                protected.update(row.value for row in promise_rows(promise_path.read_text(encoding='utf-8'))[0]
-                                 if row.item in ('采购人', '项目名称', '招标编号', '项目编号') and not unconfirmed(row.value))
-            # 仅去法定组织后缀得到精确简称；不屏蔽包含简称的旧项目名。
-            protected.update(short for name in tuple(protected)
-                             if len(short := re.sub(r'(?:股份有限公司|有限责任公司|有限公司)$', '', name)) >= 4)
-        hard = [name for name in hard if name not in protected]
-        soft = [name for name in soft if name not in protected]
+                protected.update(value['name'] for key in ('company', 'signer')
+                                 if (value := snapshot.get(key) or {}).get('name'))
 
-        def _uniq(names: list[str]) -> list[str]:
-            seen: set[str] = set()
-            return [n for n in names if not (n in seen or seen.add(n))]
+        def unique(names):
+            return list(dict.fromkeys(name for name in names if name not in protected))
+        candidates = unique(candidates)
+        filename_names = unique(name for name in filename_names if name not in candidates)
         lines = (text or '').splitlines()
-        hard_hits = scan_residue(lines, _uniq(hard))
-        soft_hits = scan_residue(lines, _uniq([n for n in soft if n not in set(_uniq(hard))]))
-        if not hard_hits and (not soft_hits):
-            total = len(_uniq(hard)) + len(_uniq(soft))
-            return f'[残留扫描通过] 扫描 {total} 个旧名（硬 {len(_uniq(hard))}/疑似 {len(_uniq(soft))}），无残留。' if total else '[残留扫描通过] 扫描表为空——建议传 source_item_id 或 old_names。'
-        parts: list[str] = []
-        if hard_hits:
-            parts.append(f'[旧名残留告警] 共 {len(hard_hits)} 个旧名残留，提交前必须全部替换：\n' + '\n'.join(hard_hits))
-        if soft_hits:
-            parts.append(f'[疑似残留提示] 共 {len(soft_hits)} 个词来自来源文件名（项目名常混通用术语），逐条核对：旧项目用语→替换；确认是通用术语→忽略并在汇报里说明一句：\n' + '\n'.join(soft_hits))
+        named_hits = scan_residue(lines, candidates)
+        filename_hits = scan_residue(lines, filename_names)
+        if not candidates and not filename_names:
+            return '[旧名检查提示] 没有可供扫描的名称线索；不能据此判断正文不存在旧名称。'
+        if not named_hits and not filename_hits:
+            return '[旧名检查提示] 当前候选名称未命中；不能据此判断正文不存在其他旧名称。'
+        parts = ['[疑似旧名提示] 以下仅为文本匹配，不构成错误或完成门槛；请结合当前项目、案例和引用上下文判断。']
+        if named_hits:
+            parts.extend(['候选名称：', *named_hits])
+        if filename_hits:
+            parts.extend(['来源文件名线索：', *filename_hits])
         return '\n'.join(parts)
     except Exception as e:
-        return f'[残留扫描失败] {type(e).__name__}: {e}'
+        return f'[旧名检查提示] 暂时无法完成扫描：{type(e).__name__}: {e}；请结合原文自行判断。'
 
 def re_split_name(stem: str) -> list[str]:
     import re

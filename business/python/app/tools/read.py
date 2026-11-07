@@ -30,15 +30,15 @@ def _list_in_task(kind: str, task_id: str | None) -> list[dict]:
     return [r for r in rows if r['kind'] == kind and artifact_store.package_ready(r['artifact_id'], r)]
 
 def read_artifact(contract: str, artifact_id: str = '',
-                  view: Literal['index', 'section', 'sources', 'full'] = 'index',
+                  view: Literal['index', 'section', 'full'] = 'index',
                   volume: str = '', section_path: list[str] | None = None,
-                  source_ids: list[str] | None = None, content_seq: int | None = None) -> str:
+                  content_seq: int | None = None) -> str:
     """按契约读取当前成果，默认index仅返回版本、范围与目录索引，不返回全部来源原文。
 
     后续分析/编写阶段需要引用结构化成果（如投标目录）时必须使用本工具，
     不要猜测文件路径。contract 如：tender.directory/tender-response-docs@1
 
-    目录section视图填volume和section_path（从一级开始的完整标题数组），返回该节点及子树、引用的完整来源条目；只需某些依据时sources视图填1至8个source_ids。
+    目录section视图填volume和section_path（从一级开始的完整标题数组），返回该节点及子树和直接来源依据。
     content_seq可填index返回的版本；版本变化报错，须重新读取index，不能使用旧依据。
     已在当前上下文且版本相同的所需内容直接复用；内容已被压缩移出时按范围重读。只有确需全局完整JSON时显式view=full，不例行整读。
     非目录成果先index查看字段，再显式full取内容。同类成果有多份时用artifact_id指定。
@@ -84,9 +84,9 @@ def read_artifact(contract: str, artifact_id: str = '',
     except ValueError:
         return '[读取失败] 成果内容不是合法 JSON，可能已被外部破坏'
     try:
-        if view not in ('index', 'section', 'sources', 'full'):
+        if view not in ('index', 'section', 'full'):
             raise ValueError('未知读取视图')
-        if view in ('index', 'full') and (volume or section_path or source_ids):
+        if view in ('index', 'full') and (volume or section_path):
             raise ValueError('index/full不接受范围参数')
         if view == 'full':
             return raw
@@ -96,14 +96,14 @@ def read_artifact(contract: str, artifact_id: str = '',
                 raise ValueError('此成果只支持index/full')
             result['fields'] = list(content) if isinstance(content, dict) else []
         else:
-            result.update(_directory_view(content, view, volume, section_path, source_ids))
+            result.update(_directory_view(content, view, volume, section_path))
         return json.dumps(result, ensure_ascii=False, separators=(',', ':'))
     except ValueError as error:
         return '[读取失败] ' + str(error)
 
 
-def _directory_view(content, view, volume, section_path, source_ids):
-    docs, registry = content['response_documents'], content.get('registry', {})
+def _directory_view(content, view, volume, section_path):
+    docs = content['response_documents']
     def nodes(tree, parents=()):
         for node in tree:
             path = (*parents, node['目录名称'])
@@ -111,31 +111,18 @@ def _directory_view(content, view, volume, section_path, source_ids):
             yield from nodes(node.get('children', []), path)
     if view == 'index':
         return {'meta': content.get('meta', {}), 'numbering': content.get('numbering'),
-                'page_target': content.get('page_target'), 'source_count': len(registry),
+                'page_target': content.get('page_target'),
                 'response_documents': [dict(name=d['name'], scope=d.get('scope', ''),
                     sections=[{'path': list(p), 'delivery': n.get('交付形态', '')} for p, n in nodes(d.get('directory', []))]) for d in docs]}
-    if view == 'sources':
-        if volume or section_path or not source_ids or len(source_ids) > 8 or len(set(source_ids)) != len(source_ids):
-            raise ValueError('sources须提供1至8个不重复source_ids，不填volume/section_path')
-        unknown = set(source_ids) - set(registry)
-        if unknown:
-            raise ValueError('不存在的来源：' + ','.join(sorted(unknown)))
-        return {'registry': {rid: registry[rid] for rid in source_ids}}
-    if source_ids or not volume or not section_path:
-        raise ValueError('section须提供volume和从一级开始的section_path，不填source_ids')
+    if view != 'section' or not volume or not section_path:
+        raise ValueError('section须提供volume和从一级开始的section_path')
     matches = [n for d in docs if d['name'] == volume for p, n in nodes(d.get('directory', [])) if list(p) == section_path]
     if len(matches) != 1:
         raise ValueError('目录路径不存在或不唯一，请从当前index选择完整路径')
-    node = matches[0]
     ancestors = [{k: v for k, v in n.items() if k != 'children'}
                  for d in docs if d['name'] == volume for p, n in nodes(d.get('directory', []))
                  if len(p) < len(section_path) and list(p) == section_path[:len(p)]]
-    ids = {rid for n in [*ancestors, *[n for _, n in nodes([node])]]
-           for k in ('来源位置', '理由来源') for rid in n.get(k, [])}
-    unknown = ids - set(registry)
-    if unknown:
-        raise ValueError('目录引用来源缺失：' + ','.join(sorted(unknown)))
-    return {'meta': content.get('meta', {}), 'page_target': content.get('page_target'), 'numbering': content.get('numbering'),
-            'volume': volume, 'scope': next(d.get('scope', '') for d in docs if d['name'] == volume),
-            'section_path': section_path, 'ancestors': ancestors, 'node': node,
-            'registry': {rid: registry[rid] for rid in sorted(ids)}}
+    return {'meta': content.get('meta', {}), 'page_target': content.get('page_target'),
+            'numbering': content.get('numbering'), 'volume': volume,
+            'scope': next(d.get('scope', '') for d in docs if d['name'] == volume),
+            'section_path': section_path, 'ancestors': ancestors, 'node': matches[0]}

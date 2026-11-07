@@ -111,13 +111,19 @@ def fit_table(element, available_twips):
     if total <= available_twips or total <= 0: return
     ratio = available_twips / total
     for column in grid:
-        column.set(qn('w:w'), str(max(1,round(int(column.get(qn('w:w')))*ratio))))
+        # An omitted grid width is legal automatic layout, not a numeric zero.
+        # Preserve that instruction; only scale widths explicitly present in the source.
+        value = column.get(qn('w:w'))
+        if value is not None:
+            column.set(qn('w:w'), str(max(1,round(int(value)*ratio))))
     for node in element.iter():
         if node.tag in {qn('w:tcW'), qn('w:tblW'), qn('w:tblInd'), qn('w:wBefore'), qn('w:wAfter')} and node.get(qn('w:type'),'dxa') == 'dxa':
             value = node.get(qn('w:w'))
             if value is not None: node.set(qn('w:w'), str(round(int(value)*ratio)))
         elif node.tag == qn('w:gridCol') and node.getparent() is not grid:
-            node.set(qn('w:w'),str(max(1,round(int(node.get(qn('w:w')))*ratio))))
+            value = node.get(qn('w:w'))
+            if value is not None:
+                node.set(qn('w:w'),str(max(1,round(int(value)*ratio))))
 
 
 def keep_table_rows(element, following=None):

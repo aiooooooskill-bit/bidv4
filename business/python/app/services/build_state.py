@@ -1,11 +1,9 @@
 """制作依据与实际文件对账；保存正文，不通过删除文件处理目录变化。"""
 import json
-import re
 from .. import artifact_store, db
-from ..promises import promise_rows, unconfirmed
 from . import page_flow
 from . import bidder
-from ..tools.body_contract import body_nodes_for_task, multi_volume, volume_key, sanitize_name, document_name, NON_PROSE_DELIVERY
+from ..tools.body_contract import body_nodes_for_task, multi_volume, volume_key, sanitize_name, document_name, section_identity, _iter_nodes, NON_PROSE_DELIVERY
 
 
 def read(tid):
@@ -17,31 +15,28 @@ def save(tid, value):
     artifact_store._atomic_write(artifact_store.work_dir(tid) / 'body/.build-state.json', json.dumps(value, ensure_ascii=False))
 
 
-GUIDE_REFERENCE_RE = re.compile(r'(?<![A-Za-z0-9_])(?:MAND|REQ|TPL|SCORE|CLAR)-\d+(?![A-Za-z0-9_])', re.IGNORECASE)
-
-
-def guide_reference_ids(content):
-    from ..tools.assemble_tender import _norm_id
-    return list(dict.fromkeys(_norm_id(match.upper()) for match in GUIDE_REFERENCE_RE.findall(content)))
-
-
-def guide_registry(tid, content_hash=None):
-    evidence = read(tid).get('guide_evidence')
-    path = artifact_store.work_dir(tid) / 'body/写作指引.md'
-    current_hash = content_hash if content_hash is not None else page_flow.file_hash(path) if path.is_file() else None
-    return evidence['registry'] if evidence and evidence['hash'] == current_hash else None
-
-
 def guide_reference_issues(tid, content, evidence_hash=None):
-    from ..tools.validate_body import _parse_guide_rows
-    registry = guide_registry(tid, evidence_hash)
+    """Check explicit source and line ranges in arbitrary Markdown without table assumptions."""
+    from ..source_lines import split_source_lines
+    from ..tools.validate_analysis import _known_file_spans, _L_RANGE
+    selected = page_flow.source_selection(tid)
+    names = [name for name in [selected['main'], *(s['file'] for s in selected['supplements'])] if name]
+    root = artifact_store.work_dir(tid)
+    limits = {}
+    for name in names:
+        parsed = root / 'parse' / name / (name + '.md')
+        if parsed.is_file():
+            limits[name] = len(split_source_lines(parsed.read_text(encoding='utf-8')))
     issues = []
-    for line, cells, columns in _parse_guide_rows(content):
-        index = columns.get('依据')
-        raw = cells[index] if index is not None and index < len(cells) else ''
-        missing = [ref for ref in guide_reference_ids(raw) if not str(((registry or {}).get(ref) or {}).get('text') or '').strip()]
-        if missing:
-            issues.append(f'写作指引.md:{line} 依据 {"、".join(missing)} 未关联到此版本指引的可信来源，请核对依据或重新生成指引')
+    for line_number, line in enumerate(content.splitlines(), 1):
+        matched = {name for _, _, name in _known_file_spans(line, names)}
+        if len(matched) != 1:
+            continue
+        name = next(iter(matched))
+        for match in _L_RANGE.finditer(line):
+            for value in match.groups():
+                if value and (name not in limits or int(value) > limits[name]):
+                    issues.append(f'写作指引.md:{line_number} 引用 {name} 的 L{value} 无法在当前解析稿中定位')
     return issues
 
 
@@ -56,7 +51,8 @@ def sections(tid):
     for vol, title, delivery in body_nodes_for_task(tid, content):
         path = 'body/' + (volume_key(vol) + '/' if multi_volume(content) else '') + sanitize_name(title) + '.docx'
         if title != '目录' and (delivery != '目录容器' or (artifact_store.work_dir(tid) / path).is_file() or path in owned):
-            result.append({'volume': vol, 'title': title, 'path': path})
+            node = next(node for doc in content['response_documents'] if document_name(doc) == vol for node in _iter_nodes(doc.get('directory') or []) if section_identity(node) == title)
+            result.append({'volume': vol, 'title': title, 'display_title': node['目录名称'], 'path': path})
     return result
 
 
@@ -64,7 +60,7 @@ def section_basis(tid, section):
     content = page_flow.directory(tid)['content']
     def find(nodes, ancestors=()):
         for node in nodes:
-            if node['目录名称'] == section['title']:
+            if section_identity(node) == section['title']:
                 return {'ancestors': ancestors, 'node': {k: v for k, v in node.items() if k not in ('level', '_id', 'children')}}
             if node.get('children'):
                 found = find(node['children'], (*ancestors, node['目录名称']))
@@ -92,6 +88,11 @@ def snapshot(tid, versions=None):
     reference_issues = guide_reference_issues(tid, guide_path.read_text()) if guide_path.is_file() else []
     if reference_issues and planning['guide'] == 'ready':
         planning['guide'] = 'stale'
+    from . import lots
+    if lots.metadata(tid):
+        from . import lot_inputs
+        if not lot_inputs.status(tid)['ok']:
+            planning['promises'] = 'missing'
     changes = {}
     labels = {'sources': '招标来源', 'analysis': '招标解读', 'directory': '目录内容或目标篇幅', 'guide': '写作指引', 'bidder':'投标主体或代表', 'assets':'已采用公司资料', 'references':'已采用参考来源'}
     for kind in ('guide', 'promises'):
@@ -148,52 +149,29 @@ def preparation_stamp(tid, stage, versions=None):
     return {'basis': versions[stage], 'hash': page_flow.file_hash(path) if path.is_file() else None, 'inputs': inputs}
 
 
-def promise_values(content):
-    result = {}
-    rows, found = promise_rows(content)
-    for row in rows:
-        if not row.item or not row.value:
-            raise ValueError(f'承诺清单第{row.line}行：事项和值不能为空，缺列请补齐')
-        if row.item in result:
-            raise ValueError('承诺事项重复：' + row.item)
-        result[row.item] = row.value
-    return result, found
-
-
 def check_preparation_write(tid, stage, content):
-    if stage != 'promises':
-        return
-    proposed, _ = promise_values(content)
-    path = artifact_store.work_dir(tid) / 'body/关键事实与承诺.md'
-    if not path.is_file():
-        validate_preparation(tid, stage, content)
-        return
-    previous, _ = promise_rows(path.read_text())
-    normalized = lambda value: re.sub(r'\s+', '', value)
-    differences = []
-    for _, key, value, _ in previous:
-        if not key:
-            continue
-        if unconfirmed(value):
-            continue
-        if normalized(proposed.get(key, '')) != normalized(value):
-            differences.append(f'{key}：{value} → {proposed.get(key, "删除") or "空值"}')
-    if differences:
-        raise ValueError('已有承诺值需要用户处理，未写入：' + '；'.join(dict.fromkeys(differences)) + '。请在关键事实与承诺页签编辑并保存。')
+    if stage == 'promises':
+        path = artifact_store.work_dir(tid) / 'body/关键事实与承诺.md'
+        if path.is_file():
+            previous = path.read_text(encoding='utf-8')
+            if previous.strip() and previous.strip() not in content:
+                raise ValueError('已有关键事实与承诺须保留；如需修改，请在页面编辑并保存。')
     validate_preparation(tid, stage, content)
 
 
 def validate_preparation(tid, stage, content, *, evidence_hash=None):
+    if not content.strip():
+        raise ValueError('制作准备文档不能为空')
+    if stage == 'promises':
+        from . import lot_inputs
+        if evidence_hash:
+            lot_inputs.user_content(tid, content, evidence_hash)
+        else:
+            lot_inputs.require(tid)
     if stage == 'guide':
-        from ..tools.validate_body import _validate_guide
-        issues, _, _ = _validate_guide(content, tid)
-        issues.extend(guide_reference_issues(tid, content, evidence_hash))
+        issues = guide_reference_issues(tid, content, evidence_hash)
         if issues:
-            raise ValueError('写作指引校验未通过：' + '；'.join(issues))
-    else:
-        values, found = promise_values(content)
-        if not found or not values or any(not value for value in values.values()):
-            raise ValueError('承诺清单须包含事项、值的表格，事项和值不能为空')
+            raise ValueError('写作指引引用校验未通过：' + '；'.join(issues))
 
 
 def record_guide_write(tid, previous_hash, replace):
@@ -206,9 +184,7 @@ def record_guide_write(tid, previous_hash, replace):
             return
         evidence = value.get('guide_evidence')
         if replace:
-            directory = page_flow.directory(tid)
-            value['guide_evidence'] = {'hash': current_hash,
-                                       'registry': directory['content'].get('registry', {}) if directory else {}}
+            value['guide_evidence'] = {'hash': current_hash}
         elif evidence and evidence['hash'] == previous_hash:
             evidence['hash'] = current_hash
         else:
@@ -221,7 +197,7 @@ def record_preparation(tid, stage, session_id=None, *, evidence_hash=None):
         raise ValueError('规划阶段无效')
     path = artifact_store.work_dir(tid) / ('body/写作指引.md' if stage == 'guide' else 'body/关键事实与承诺.md')
     if not path.is_file() or not path.read_text().strip():
-        raise ValueError('规划文件尚未生成')
+        raise ValueError(f'规划文件尚未生成：{path}；请先写入此文件，再调用 build_preparation(stage={stage}) 进行校验记录')
     with artifact_store.write_lock():
         validate_preparation(tid, stage, path.read_text(), evidence_hash=evidence_hash)
         if stage == 'promises' and snapshot(tid)['build_preparation']['guide'] != 'ready':

@@ -3,6 +3,7 @@ import json
 from docx.oxml.ns import qn
 from ..parse import write_atomic
 from ..parse.docx_text import load_text_document, paragraph_text
+from ..source_lines import split_source_lines
 from . import page_flow
 
 
@@ -36,7 +37,7 @@ def prepare(item):
     path = item['parse_dir'] / (item['name'] + '.annotations.md')
     text = '\n'.join(lines)
     write_atomic(path, text)
-    manifest = {'source_sha256': item['sha256'], 'sha256': page_flow.file_hash(path), 'lines': len(text.splitlines()), 'comments': entries}
+    manifest = {'source_sha256': item['sha256'], 'sha256': page_flow.file_hash(path), 'lines': len(split_source_lines(text)), 'comments': entries}
     write_atomic(path.with_suffix('.json'), json.dumps(manifest, ensure_ascii=False))
 
 

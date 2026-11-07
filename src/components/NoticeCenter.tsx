@@ -1,6 +1,6 @@
 import {useState,useSyncExternalStore,type ReactNode} from 'react';
 import {Modal} from './Modal';
-import {businessText} from './MarkdownDocument';
+import {displayText} from '../lib/displayText';
 import {ApiError,type Flow,type Execution} from '../api';
 import {actionSatisfied,actionNames,deliveryReady} from '../../shared/delivery-status.js';
 
@@ -27,7 +27,7 @@ export function putNotice(n:TaskNotice,showToast=false){
   if(showToast&&(!existing||existing.message!==n.message))toast=n;
   emit();
 }
-export function clearNotice(id:string){dismissed.delete(id);items=items.filter(n=>n.id!==id);if(toast?.id===id)toast=null;emit();}
+export function clearNotice(id:string){if(!dismissed.has(id)&&!items.some(n=>n.id===id)&&toast?.id!==id)return;dismissed.delete(id);items=items.filter(n=>n.id!==id);if(toast?.id===id)toast=null;emit();}
 function dismissNotices(notices:TaskNotice[]){
   const ids=new Set(notices.map(n=>n.id));
   // Only state-derived notices can return without a new user operation.
@@ -37,11 +37,21 @@ function dismissNotices(notices:TaskNotice[]){
 export const executionNoticeId=(tid:string,e:Execution)=>`${tid}:execution:${e.kind}:${e.action_id}`;
 export function syncExecutionNotices(tid:string,flow:Flow){
   const sourceNoticeId=tid+':analysis-source';
+  const packageNoticeId=tid+':package-selection';
+  const waitingLots=!flow.lot&&!flow.lot_selection&&flow.lot_candidates&&['multiple','uncertain'].includes(flow.lot_candidates.kind);
+  if(waitingLots)putNotice({id:packageNoticeId,scope:tid,kind:'warning',title:'请选择参与采购包',message:'采购包已识别，请通过主体信息行的“选择采购包”确认参与范围；确认前不会继续解读、制作。',version:flow.input_versions.discover});else clearNotice(packageNoticeId);
   const analysing=flow.execution?.kind==='analyse'&&['running','needs_input'].includes(flow.execution.state);
   const message=!flow.source_selection.main?'请选择或上传主文件，再启动解读或自动完成。':
-    flow.analysis_current===false&&!analysing&&flow.files.some(f=>f.path.startsWith('analysis/'))?'来源已变化或解读尚未完成。此前成果保留，请重新解读后继续制作。':'';
+    flow.analysis_current===false&&!analysing&&!waitingLots&&flow.execution?.kind!=='discover'&&flow.files.some(f=>f.path.startsWith('analysis/'))?'来源已变化或解读尚未完成。此前成果保留，请重新解读后继续制作。':'';
   if(message)putNotice({id:sourceNoticeId,scope:tid,kind:'warning',title:'解读依据待核对',message,version:flow.input_versions.analyse});
   else clearNotice(sourceNoticeId);
+  const reviewId=tid+':review-stale';
+  if(flow.review.status==='stale')putNotice({id:reviewId,scope:tid,kind:'warning',title:'审查报告待更新',message:'文件或招标依据已变化，当前报告属于此前版本，请重新审核。',version:flow.input_versions.review});else clearNotice(reviewId);
+  const affected=flow.body_sections.filter(section=>flow.body_files.includes(section.path)&&['stale','unverified'].includes(section.status));
+  const bodyId=tid+':body-stale';
+  if(affected.length)putNotice({id:bodyId,scope:tid,kind:'warning',title:'正文依据待核对',message:affected.length+'章现有Word正文的编写依据待核对。请逐章核对后保留，或按需重新生成；已有内容保留。',detail:affected.map(section=>section.display_title??section.title).join('、'),version:flow.input_versions.revise});else clearNotice(bodyId);
+  const preparationId=tid+':preparation-stale',preparation=([{key:'guide',label:'写作指引'},{key:'promises',label:'关键事实与承诺'}] as const).filter(stage=>flow.build_preparation[stage.key]==='stale'||flow.body_files.length>0&&flow.build_preparation[stage.key]!=='ready');
+  if(preparation.length)putNotice({id:preparationId,scope:tid,kind:'warning',title:'制作准备待核对',message:'请补齐或核对保存'+preparation.map(stage=>stage.label).join('、')+'后，再修改正文。',version:flow.input_versions.revise});else clearNotice(preparationId);
   if(deliveryReady(flow))clearNotice(tid+':export');
   const current=flow.execution;
   for(const notice of [...items,...dismissed.values()]){
@@ -73,8 +83,8 @@ export function reportError(value:unknown,options:{id?:string;scope?:string;titl
   const stale=/409|已变化|版本|过期/.test(raw);
   const network=value instanceof ApiError&&[502,503,504].includes(value.status)||/Failed to fetch|fetch failed|NetworkError|502|503/.test(raw);
   const model=/模型|凭证|图片输入|model|provider|credential|api.?key|inputModalities|image input/i.test(raw);
-  const message=options.message??(stale?'内容已被更新，本次保存或提交未完成。请读取最新状态后重试。':model?'当前模型调用未完成，请检查 dsh 中的模型配置、凭证及图片输入能力。':network?'暂时无法连接服务，本次操作未完成。可重试当前操作。':/Invalid PDF|PasswordException|password|图片无法解码/i.test(raw)?'原件无法预览，请检查文件是否损坏或需要密码。':/Can't find end of central directory|invalid zip|corrupt/i.test(raw)?'Word文件无法打开，请检查原件是否为有效DOCX。':value instanceof ApiError&&[413,415].includes(value.status)?businessText(raw):value instanceof ApiError&&value.status>=400&&value.status<500&&!/[A-Za-z]{4,}|Traceback|\n/.test(raw)?businessText(raw):'本次操作未完成，已有内容保留。请重试当前操作；若仍失败，可查看详细信息。');
-  putNotice({id:options.id??`${options.scope??activeScope}:error:${raw}`,scope:options.scope??activeScope,kind:'error',title:options.title??'操作未完成',message,version:options.version,execution:options.execution,submission:options.submission,detail:message!==raw?businessText(raw).slice(0,8000):undefined,action:options.retry?{label:options.retryLabel??'重新读取',run:options.retry}:undefined},true);
+  const message=options.message??(stale?'内容已被更新，本次保存或提交未完成。请读取最新状态后重试。':model?'当前模型调用未完成，请检查 dsh 中的模型配置、凭证及图片输入能力。':network?'暂时无法连接服务，本次操作未完成。可重试当前操作。':/Invalid PDF|PasswordException|password|图片无法解码/i.test(raw)?'原件无法预览，请检查文件是否损坏或需要密码。':/Can't find end of central directory|invalid zip|corrupt/i.test(raw)?'Word文件无法打开，请检查原件是否为有效DOCX。':value instanceof ApiError&&[413,415].includes(value.status)?displayText(raw):value instanceof ApiError&&value.status>=400&&value.status<500&&!/[A-Za-z]{4,}|Traceback|\n/.test(raw)?displayText(raw):'本次操作未完成，已有内容保留。请重试当前操作；若仍失败，可查看详细信息。');
+  putNotice({id:options.id??`${options.scope??activeScope}:error:${raw}`,scope:options.scope??activeScope,kind:'error',title:options.title??'操作未完成',message,version:options.version,execution:options.execution,submission:options.submission,detail:message!==raw?displayText(raw).slice(0,8000):undefined,action:options.retry?{label:options.retryLabel??'重新读取',run:options.retry}:undefined},true);
 }
 export function NoticeButton(){
   const s=useTaskNotices(),count=s.items.filter(n=>n.scope===s.activeScope).length;

@@ -83,6 +83,8 @@ def load_text_document(path):
                 continue
             visited.add(member)
             for kind, target in _relationships(archive, member):
+                if kind in (RT.PACKAGE, RT.OLE_OBJECT):
+                    continue
                 archive.getinfo(target)
                 if kind == RT.IMAGE:
                     images.add(target)

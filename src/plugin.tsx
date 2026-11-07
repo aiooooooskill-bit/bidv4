@@ -1,4 +1,6 @@
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useRef } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { setWorkbenchVisible } from "./lib/workbenchVisibility";
 import App from "./App";
 import {AGENT_OPEN_EVENT} from './lib/agentConversation';
 import baseCss from "./styles.css";
@@ -14,8 +16,7 @@ const cssText=tokensCss+baseCss+readerCss+workspaceCss+libraryCss;
 /**
  * dsh client 插件。契约见 docs/dsh-contracts.md（实测自运行中的 dsh）。
  * 落点：
- *  - `sidebar.footer.action`（list）—— 入口按钮
- *  - `shell.overlay`（list, scope:root, owner props = {}）—— 全屏工作台浮层
+ *  - `sidebar.panellist` + `main` —— 宿主原生全局导航入口
  * 不占用 root/sidebar/conversation/details 这四个 single slot（占用即替换官方组件）。
  */
 
@@ -30,36 +31,13 @@ function mountStyle() {
 }
 function unmountStyle() { document.getElementById(STYLE_ID)?.remove(); }
 
-// 模块级极简 store：浮层开合。dsh 的 slot 之间没有共享状态通道，用订阅者模式。
-const SURFACE_ACTIVATE_EVENT = "dsh:conversation-surface-activate";
 const SURFACE_ID = "ooo-bidpliot";
-let open = false;
-const listeners = new Set<(v: boolean) => void>();
-function setOpen(v: boolean) {
-  if (v === open) return;
-  if (v && !window.dispatchEvent(new CustomEvent(SURFACE_ACTIVATE_EVENT, { cancelable:true, detail: { id: SURFACE_ID, activate:()=>setOpen(true) } }))) return;
-  open = v;
-  for (const fn of listeners) fn(v);
-}
-function subscribe(fn: (v: boolean) => void) {
-  listeners.add(fn);
-  return () => { listeners.delete(fn); };
-}
-
-function SidebarEntry({ wide }: { wide?: boolean }) {
-  const [active, setActive] = useState(open);
-  useEffect(() => subscribe(setActive), []);
-  return (
-    <button className="bp-entry" data-active={active} type="button"
-      onClick={() => active?window.dispatchEvent(new Event('ooo-bidpliot:request-close')):setOpen(true)} title="ooo-bidpliot">
-      <span className="bp-entry-mark">标</span>
-      {wide === false ? null : <span>ooo-bidpliot</span>}
-    </button>
-  );
-}
-
-function OverlayRoot() {
-  return <App onClose={() => setOpen(false)} />;
+function SidebarIcon({ size }: { size: number }) {
+  return <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+    <path d="M2 7.8C2 5.2 3.9 3 6.5 3c2.4 0 4.2 1.7 5.5 4.5C13.3 4.7 15.1 3 17.5 3 20.1 3 22 5.2 22 7.8v9.1c0 2.5-1.8 4.1-4.1 4.1-2.8 0-4.5-1.8-5.9-4.4C10.6 19.2 8.9 21 6.1 21 3.8 21 2 19.4 2 16.9z" fill="#263e64"/>
+    <path d="M5.4 8c0-1 .5-1.7 1.3-1.7 1.3 0 2.6 1.9 3.5 4.3v4.2c-1 1.8-2.3 2.9-3.5 2.9-.8 0-1.3-.5-1.3-1.4z" fill="#81a8d8"/>
+    <path d="M18.6 8c0-1-.5-1.7-1.3-1.7-1.3 0-2.6 1.9-3.5 4.3v4.2c1 1.8 2.3 2.9 3.5 2.9.8 0 1.3-.5 1.3-1.4z" fill="#b2cbe8"/>
+  </svg>;
 }
 
 interface Slots {
@@ -74,24 +52,32 @@ interface ClientContext {
 export function apply(ctx: ClientContext): void {
   const slots = ctx.get("slots") as Slots | undefined;
   if (slots === undefined) return;
+  const layout = ctx.get('layout') as { selectPanel: (id: string | null) => void; panelInfo: { getSnapshot: () => { activePanelId: string | null } } };
+  const container = document.createElement('div');
+  container.className = 'bp-panel-host';
+  let root: Root | undefined;
+  const closeWorkbench = () => {
+    layout.selectPanel(null);
+    // An explicit close has passed the navigation guard: discard the old tree.
+    const closed = root;
+    queueMicrotask(() => { if (root === closed && !container.isConnected) { root?.unmount(); root = undefined; } });
+  };
+  function MainWorkbench() {
+    const host = useRef<HTMLDivElement>(null);
+    useLayoutEffect(() => {
+      host.current!.appendChild(container);
+      if (!root) { root = createRoot(container); root.render(<App onClose={closeWorkbench} />); }
+      setWorkbenchVisible(true);
+      return () => { setWorkbenchVisible(false); container.remove(); };
+    }, []);
+    return <div ref={host} className="bp-panel-seat" />;
+  }
+  ctx.effect(() => () => { setWorkbenchVisible(false); root?.unmount(); container.remove(); }, 'ooo-bidpliot: panel lifetime');
 
   ctx.effect(() => { mountStyle(); return unmountStyle; }, "ooo-bidpliot: style");
   ctx.effect(startRenderService, 'ooo-bidpliot: document rendering');
   ctx.effect(startBusinessLinks, 'ooo-bidpliot: authenticated document links');
   ctx.effect(() => startProjectUpdates((ctx.get('sessions') as {list:Parameters<typeof startProjectUpdates>[0]}).list,()=>window.dispatchEvent(new Event('ooo-bidpliot:changed'))), 'ooo-bidpliot: shared project updates');
-  ctx.effect(() => {
-    const deactivate = (event: Event) => {
-      const detail = (event as CustomEvent<{ id?: string; activate:()=>void }>).detail;
-      if (detail?.id && detail.id !== SURFACE_ID && open) {
-        event.preventDefault();
-        window.dispatchEvent(new CustomEvent('ooo-bidpliot:request-close',{detail:{afterClose:detail.activate}}));
-      }
-    };
-    window.addEventListener(SURFACE_ACTIVATE_EVENT, deactivate);
-    return () => window.removeEventListener(SURFACE_ACTIVATE_EVENT, deactivate);
-  }, "ooo-bidpliot: surface coordination");
-
-
   ctx.effect(() => {
     const openExecution=(event:Event)=>{
       const {sessionId}=(event as CustomEvent<{sessionId:string}>).detail;
@@ -106,28 +92,17 @@ export function apply(ctx: ClientContext): void {
 
 
   ctx.effect(
-    () => slots.inject("sidebar.footer.action", () =>
-      slots.register({ name: "sidebar.footer.action", id: "ooo-bidpliot-entry" }, SidebarEntry)),
+    () => slots.inject("main", () =>
+      slots.register({ name: "main", key: SURFACE_ID }, MainWorkbench)),
+    "ooo-bidpliot: main panel",
+  );
+  ctx.effect(
+    () => slots.inject("sidebar.panellist", () =>
+      slots.register({ name: "sidebar.panellist", id: SURFACE_ID, label: "ooo-bidpliot", order: 200 }, SidebarIcon)),
     "ooo-bidpliot: sidebar entry",
   );
 
-  // shell.overlay 是 list 型：只在打开时注册，关闭即注销，不常驻占位。
-  ctx.effect(
-    () => slots.inject("shell.overlay", () => {
-      let dispose: (() => void) | undefined;
-      const sync = (v: boolean) => {
-        if (v && !dispose) {
-          dispose = slots.register({ name: "shell.overlay", id: "ooo-bidpliot-workbench" }, OverlayRoot);
-        } else if (!v && dispose) {
-          dispose(); dispose = undefined;
-        }
-      };
-      sync(open);
-      const off = subscribe(sync);
-      return () => { off(); dispose?.(); };
-    }),
-    "ooo-bidpliot: overlay workbench",
-  );
+
 }
 
-export const inject = ["slots", "sessions", "uiWorkspace"];
+export const inject = ["slots", "sessions", "uiWorkspace", "layout"];

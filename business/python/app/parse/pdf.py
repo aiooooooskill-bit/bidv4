@@ -599,7 +599,8 @@ def insert_page_text(md: str, page_no: int, text: str) -> str:
 
     无该页锚点时追加到文末。插入块首行标记来源，下游引用可识别转写档位。
     """
-    lines = md.splitlines()
+    from ..source_lines import split_source_lines
+    lines = split_source_lines(md)
     anchor = f"<!-- p:{page_no} -->"
     block = [f"> [视觉模型转写 p:{page_no}]", *[ln for ln in text.strip().splitlines() if ln.strip()], ""]
     for i, ln in enumerate(lines):

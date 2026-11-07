@@ -82,15 +82,14 @@ def directory(tid):
 
 def files(tid):
     root = artifact_store.work_dir(tid)
-    from .build_state import guide_registry
     result = []
     for folder in ('analysis', 'body'):
         for p in sorted((root / folder).glob('*.md')):
             item = {'path': p.relative_to(root).as_posix(), 'content': p.read_text(), 'hash': file_hash(p), 'modified_at': p.stat().st_mtime_ns / 1_000_000}
-            if item['path'] == 'body/写作指引.md':
-                registry = guide_registry(tid, item['hash'])
-                if registry is not None:
-                    item['registry'] = registry
+            if folder=='analysis':
+                from .source_evidence import _bindings
+                value=_bindings(tid).get(item['path'])
+                item['evidence_bindings']=value['cells'] if value and value['hash']==item['hash'] else []
             result.append(item)
     return result
 
@@ -103,6 +102,9 @@ def set_sources(tid, main_file, supplements):
     from ..parse import write_atomic
     require_task(tid)
     require_idle(tid)
+    from .lots import metadata, selection
+    if metadata(tid):
+        raise BusinessError(403, '标项招标来源为项目解读快照，请在项目中修改')
     names = {p.name for p in artifact_store.sources_dir(tid).iterdir() if p.is_file() and not p.name.startswith('.')}
     if not isinstance(main_file, str) or not isinstance(supplements, list) or any(not isinstance(s, str) for s in supplements):
         raise BusinessError(422, '来源选择参数无效')
@@ -125,6 +127,10 @@ def input_versions(tid):
     current = directory(tid)
     content = current['content'] if current else None
     from .bidder import basis
+    from .lots import metadata, selection
+    lot = metadata(tid)
+    from .lot_analysis import CONTRACT
+    scope = {'parent_id': lot['parent_id'], 'label': lot['label'], 'analysis_contract': CONTRACT} if lot else None
     shared = {**source_input, 'analysis': analysis, 'directory': content, 'bidder':basis(tid)}
     from . import build_state
     from .asset_usage import basis as asset_basis
@@ -134,4 +140,4 @@ def input_versions(tid):
     body_input = {**shared, 'assets':asset_basis(tid,paths), 'references':reference_basis(tid,paths), 'guide': md.get('body/写作指引.md'), 'promises': md.get('body/关键事实与承诺.md')}
     bodies = {p.relative_to(root).as_posix(): file_hash(p) for p in (root / 'body').rglob('*.docx')}
     from .review import basis
-    return {'review': basis(tid), 'analyse': digest(source_input), 'outline': digest({**source_input, 'analysis': analysis}), 'guide': digest(planning), 'promises': digest({**planning, 'assets':asset_basis(tid,['guide','promises']), 'references':reference_basis(tid,['guide','promises']), 'guide': md.get('body/写作指引.md')}), 'body': digest(body_input), 'revise': digest({**body_input, 'body_files': bodies}), 'build': digest({**body_input, 'body_files': bodies})}
+    return {'review': basis(tid), 'discover': digest(source_input), 'analyse': digest({**source_input, 'lot': scope, 'participation': selection(tid) if not lot else None}), 'outline': digest({**source_input, 'analysis': analysis}), 'guide': digest(planning), 'promises': digest({**planning, 'assets':asset_basis(tid,['guide','promises']), 'references':reference_basis(tid,['guide','promises']), 'guide': md.get('body/写作指引.md')}), 'body': digest(body_input), 'revise': digest({**body_input, 'body_files': bodies}), 'build': digest({**body_input, 'body_files': bodies})}

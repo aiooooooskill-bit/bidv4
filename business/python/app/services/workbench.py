@@ -1,11 +1,13 @@
 from .errors import BusinessError, FileDownload, IncomingFile, Response
 '任务工作树 API（2026-08-31 重构：out/ → work/）：\n列出 / 读取 / 编辑 work/ 下的 markdown 过程产物 + docx 正文只读视图。\n\n过程文件不是产物（不进索引、无事件）：它是任务级共享、随流水线重跑覆盖的\n活中间态（parse→analysis→outline 的产物）。编辑走「探测 + 用户裁决 + 恢复点\n兜底」——base_hash 乐观探测（409 → 前端拉取最新/保留我的）、写前留恢复点\n（restorepoints/ 保留最近 3 个，与产物一致；）、成功后盖「修订=用户」头标记（模型重跑前的提示线索，见\ntender-analysis/tender-outline SKILL 纪律）。\njson/隐藏文件不进列表（机器格式，面板不是调试器）；parse/ 只读（引用行号的\n证据基准，手改=篡改原文）；.docx（tender-body 正文节/整本合册）只读——面板\n版式预览走 /workbench/raw 取字节（浏览器 docx-preview 本地渲染），文本结构\n视图走 /workbench/docx-view，修订标记的审阅在 Word（abs_path 供前端 reveal 唤起）。\n'
 import hashlib
+import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 from pydantic import BaseModel, Field
 from .. import artifact_store, db
+from ..source_lines import split_source_lines
 from ..artifact_store import RESTORE_KEEP
 from ..work_paths import resolve_work_path, is_within
 from .edit_guard import require_idle
@@ -31,7 +33,9 @@ def _resolve(task_id: str, path: str) -> Path:
     return target
 
 def _editable(task_id: str, target: Path) -> bool:
-    return not is_within(target, artifact_store.work_dir(task_id) / 'parse')
+    from .lots import metadata
+    root = artifact_store.work_dir(task_id)
+    return not is_within(target, root / 'parse')
 
 def _preparation_stage(task_id: str, target: Path) -> str | None:
     root = artifact_store.work_dir(task_id) / 'body'
@@ -149,6 +153,10 @@ async def read_content(task_id: str, path: str, start: int | None=None, end: int
         raise BusinessError(status_code=422, detail='行号区间无效')
     text = target.read_text(encoding='utf-8')
     resp = {'content': text, 'hash': _hash(text), 'revised': _revised(text), 'editable': _editable(task_id, target), 'has_restore': _has_restore(target)}
+    if path.startswith('analysis/'):
+        from .source_evidence import _bindings, digest
+        binding=_bindings(task_id).get(path)
+        resp['evidence_bindings']=binding['cells'] if binding and binding['hash']==digest(text) else []
     if start is not None:
         lines = text.split('\n')
         total = len(lines)
@@ -156,6 +164,27 @@ async def read_content(task_id: str, path: str, start: int | None=None, end: int
         resp['content'] = '\n'.join(lines[s - 1:e])
         resp['total_lines'] = total
     return resp
+
+async def read_evidence(task_id: str, analysis_path: str, reference_id: str):
+    """The popup consumes the exact selection that produced this MD link."""
+    from ..config import data_dir
+    from .page_flow import file_hash
+    from .source_evidence import bound_document, excerpt
+    _require_task(task_id)
+    parts=analysis_path.split('/')
+    if len(parts)!=2 or parts[0]!='analysis' or not parts[1].endswith('.md'):
+        raise BusinessError(422,'依据必须关联当前解读文件')
+    target=_resolve(task_id,analysis_path)
+    if not target.is_file():
+        raise BusinessError(404,'解读文件不存在')
+    binding=bound_document(task_id,analysis_path,target.read_text())
+    if reference_id not in [ref['id'] for cell in binding['cells'] for ref in cell['references']]:
+        raise BusinessError(422,'依据不属于当前解读文件')
+    sidecar=data_dir()/'evidence-versions'/task_id/(parts[1]+'.json')
+    if not sidecar.is_file() or json.loads(sidecar.read_text()).get('analysis_hash')!=file_hash(target):
+        raise BusinessError(409,'解读版本已变化，请重新核对')
+    result=excerpt(task_id,reference_id,'analysis')
+    return result
 
 async def read_docx_view(task_id: str, path: str):
     """docx 正文只读文本视图：段落编号+样式+图片/修订标记+表格概览。
@@ -183,6 +212,21 @@ async def read_raw(task_id: str, path: str):
         raise BusinessError(status_code=404, detail='工作文件不存在')
     media_type = _DOCX_MEDIA_TYPE if target.suffix == '.docx' else 'text/markdown; charset=utf-8'
     return FileDownload(target, filename=target.name, media_type=media_type)
+
+async def read_review_image(task_id: str, path: str):
+    """Serve only raster figures inside this task's review or parsed sources."""
+    _require_task(task_id)
+    root = artifact_store.work_dir(task_id).resolve()
+    try:
+        target = resolve_work_path(task_id, path)
+    except ValueError as error:
+        raise BusinessError(status_code=404, detail='图片不存在') from error
+    allowed = (root / 'review', root / 'parse')
+    media = {'.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+             '.gif': 'image/gif', '.webp': 'image/webp'}
+    if target.suffix.lower() not in media or not target.is_file() or not any(is_within(target.resolve(), folder) for folder in allowed):
+        raise BusinessError(status_code=404, detail='图片不存在')
+    return FileDownload(target, filename=target.name, media_type=media[target.suffix.lower()])
 
 class WorkbenchWrite(BaseModel):
     task_id: str
@@ -214,10 +258,49 @@ async def write_content(body: WorkbenchWrite):
             from .build_state import snapshot
             if snapshot(body.task_id)['build_preparation']['guide'] != 'ready':
                 raise BusinessError(409, '请先核对并保存当前写作指引，再保存承诺清单')
+    # Keep the existing source snapshot when a user edits an already-bound
+    # analysis document. Source bytes are still checked when evidence is read;
+    # never create a binding for an unbound or externally modified document.
+    evidence_sidecar = None
+    evidence_version = None
+    root = artifact_store.work_dir(body.task_id)
+    submitted = body.content
+    binding = None
+    if target.parent == (root / 'analysis').resolve():
+        from .report_markdown import for_task
+        submitted = for_task(body.task_id, 'analysis', submitted)
+    if target.parent == (root / 'analysis').resolve():
+        from ..config import data_dir
+        from .page_flow import file_hash
+        import json
+        evidence_sidecar = data_dir() / 'evidence-versions' / body.task_id / (target.name + '.json')
+        try:
+            candidate = json.loads(evidence_sidecar.read_text(encoding='utf-8'))
+            if candidate.get('analysis_hash') == file_hash(target) and isinstance(candidate.get('sources'), dict):
+                evidence_version = candidate
+        except (OSError, ValueError, TypeError):
+            pass
     _push_restore_point(target)
-    text = _stamp_revised(body.content)
-    artifact_store._atomic_write(target, text)
+    text = _stamp_revised(submitted)
+    if target.parent == (root / 'analysis').resolve():
+        from .source_evidence import rebind_edit, publish
+        binding=rebind_edit(body.task_id,body.path,current,text)
+        publish(body.task_id,body.path,text,binding)
+        receipt=artifact_store.meta_dir(body.task_id)/'lot-analysis'/(target.stem+'.json')
+        if receipt.is_file():
+            value=json.loads(receipt.read_text())
+            if value.get('file_hash')==_hash(current):
+                value['file_hash']=_hash(text)
+                artifact_store._atomic_write(receipt,json.dumps(value,ensure_ascii=False))
+    else:
+        artifact_store._atomic_write(target, text)
+    if stage == 'promises':
+        from . import lot_inputs
+        lot_inputs.user_content(body.task_id, text, body.base_hash, saved=True)
+    if evidence_version is not None:
+        evidence_version['analysis_hash'] = _hash(text)
+        artifact_store._atomic_write(evidence_sidecar, json.dumps(evidence_version, ensure_ascii=False))
     if stage:
         from .build_state import record_preparation
-        record_preparation(body.task_id, stage, evidence_hash=body.base_hash)
+        record_preparation(body.task_id, stage, evidence_hash=_hash(text) if stage == 'promises' else body.base_hash)
     return {'ok': True, 'hash': _hash(text)}

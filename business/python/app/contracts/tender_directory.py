@@ -7,7 +7,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from . import ContractDef
 
@@ -25,11 +25,9 @@ class TocNode(BaseModel):
     目录名称: str
     level: int = 1
     children: list["TocNode"] = Field(default_factory=list)
-    来源: list[str] = Field(default_factory=list)
-    来源位置: list[str] = Field(default_factory=list)
+    依据: str = ""
     交付形态: str = ""
     归位理由: str = ""
-    理由来源: list[str] = Field(default_factory=list)
     节点概述: str = ""
 
 
@@ -41,33 +39,32 @@ class ResponseDocument(BaseModel):
     directory: list[TocNode] = Field(default_factory=list)
 
 
-class RegistryEntry(BaseModel):
-    """来源登记条目：MAND/TPL/REQ/SCORE ID → 原文信息。"""
-
-    model_config = {"extra": "allow"}
-
-    type: str = ""
-    text: str = ""
-    出处: str = ""
-
-
-class LineageCheck(BaseModel):
-    unused_ids: list[str] = Field(default_factory=list)
-    dangling_ids: list[str] = Field(default_factory=list)
-
-
 class TenderDirectoryModel(BaseModel):
     model_config = {"extra": "allow"}
 
     response_documents: list[ResponseDocument]
-    registry: dict[str, RegistryEntry] = Field(default_factory=dict)
     meta: dict[str, str] = Field(default_factory=dict)
-    lineage_check: LineageCheck = Field(default_factory=LineageCheck)
     # 空目录守卫：脚本在未解析出目录时写入 warning 字段
     warning: str | None = None
     # 章节编号格式（缺省 None=chapter；目录编辑界面可改，合册每次现读）
     numbering: NumberingScheme | None = None
     page_target: int | None = Field(default=None, ge=1, le=1000)
+
+    @model_validator(mode='after')
+    def distinct_volume_paths(self):
+        # Check the actual filesystem keys, including case-insensitive and
+        # Unicode-equivalent names, before any volume files can be written.
+        import unicodedata
+        from ..tools.body_contract import volume_key
+
+        seen = set()
+        for document in self.response_documents:
+            name = document.name.strip() or '主册'
+            key = unicodedata.normalize('NFC', volume_key(name).casefold())
+            if key in seen:
+                raise ValueError('分册名称对应的文件路径重复，请调整册名：' + name)
+            seen.add(key)
+        return self
 
 
 TENDER_DIRECTORY = ContractDef(

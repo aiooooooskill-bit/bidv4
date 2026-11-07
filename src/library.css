@@ -147,3 +147,9 @@
 .library-pinned-dialog>.modal-actions{flex-wrap:wrap}
 @media(max-width:480px){.library-pinned-dialog>.modal-head,.library-pinned-dialog>.modal-body,.library-pinned-dialog>.modal-actions{padding-left:16px;padding-right:16px}}
 @media(max-height:600px){.library-pinned-dialog>.modal-head{padding:12px 16px}.library-pinned-dialog>.modal-head p{display:none}}
+
+/* Match the workbench's taller reading space while retaining the library layout. */
+.bp-root .library-ui{overflow:auto;min-height:0}
+.bp-root .library-ui>main{overflow:visible;flex:none;min-height:100%;box-sizing:border-box}
+.bp-root .library-ui>main>.split{height:820px;min-height:820px;max-height:none}
+@media(max-width:760px){.bp-root .library-ui>main>.split{height:auto;min-height:820px}.bp-root .library-ui>main>.split>.detail-pane{min-height:700px}}

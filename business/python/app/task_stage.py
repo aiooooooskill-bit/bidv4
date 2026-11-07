@@ -8,7 +8,7 @@
 | delivered | 产物含 tender-volume-docx（整本已合册交付） |
 | drafting  | work/body/ 有文件（正文节已开写） |
 | outlined  | 产物含 tender-response-docs（投标目录已发布） |
-| analyzed  | work/analysis/ 有文件（要点提取已跑） |
+| analyzed  | work/analysis/ 八份解读齐全 |
 | parsed    | work/parse/ 有文件（招标文件已解析） |
 | new       | 以上皆无 |
 
@@ -73,7 +73,7 @@ def derive_stage(task_id: str, schemas: set[str]) -> str:
         return "drafting"
     if _SCHEMA_DIRECTORY in schemas:
         return "outlined"
-    if _dir_has_files(work / _STAGE_DIRS["analyzed"]):
+    if all((work / 'analysis' / (name + '.md')).is_file() for name in ('structure','requirements-qualification','requirements-submission','requirements-business','requirements-format','evaluation','disqualification','clarifications')):
         return "analyzed"
     if _dir_has_files(work / _STAGE_DIRS["parsed"]):
         return "parsed"
@@ -114,7 +114,18 @@ def enrich(tasks: list[dict]) -> list[dict]:
     """给任务行附加 stage / last_activity_at（GET 列表、POST、PATCH 三处复用）。"""
     meta = compute_task_meta(tasks)
     from .services.review import list_state
+    from .services.lots import selection
+    signals = db.list_task_artifact_signals()
     for t in tasks:
+        selected = selection(t['id'])
+        if selected:
+            children = selected['task_ids']
+            stages = [derive_stage(tid, set(signals.get(tid, {}))) for tid in children]
+            meta[t['id']]['stage'] = 'delivered' if all(s == 'delivered' for s in stages) else 'drafting' if any(s in ('outlined','drafting','delivered') for s in stages) else 'analyzed' if all(s == 'analyzed' for s in stages) else 'parsed'
+            reviews = [list_state(tid)['status'] for tid in children]
+            status = 'reviewed' if all(s == 'reviewed' for s in reviews) else next((s for s in ('running','stale','failed','needs_input') if s in reviews), 'unreviewed')
+            meta[t['id']].update(review_status=status, review_mode='platform')
+            continue
         r = list_state(t["id"])
         meta[t["id"]].update(review_status=r["status"], review_mode=r["mode"])
     return [{**t, **meta.get(t["id"], {})} for t in tasks]

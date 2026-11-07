@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ..markdown import headings as markdown_headings
+from ..source_lines import split_source_lines
 
 
 def outline_with_lines(md_text: str) -> list[dict]:
@@ -10,8 +11,14 @@ def outline_with_lines(md_text: str) -> list[dict]:
 
     节点区段 = 本标题行到下一个 level<=自身 的标题行之前；末节点到文件尾。
     """
-    lines = md_text.splitlines()
-    headings = [(h.line, h.level, h.title) for h in markdown_headings(md_text)]
+    lines = split_source_lines(md_text)
+    # markdown-it normalizes a bare CR into a newline, while native read does
+    # not. Mask interior CR for parsing, then restore it in extracted titles.
+    marker = '\ue000'
+    while marker in md_text:
+        marker += '\ue000'
+    projection = '\n'.join(lines).replace('\r', marker)
+    headings = [(h.line, h.level, h.title.replace(marker, '\r')) for h in markdown_headings(projection)]
     total = len(lines)
     root: list[dict] = []
     stack: list[tuple[int, list[dict]]] = [(-1, root)]

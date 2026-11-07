@@ -1,5 +1,6 @@
 import {scopeChainOf,scopeOf} from '@deepseek-ai/dsh-scope';
 import {taskPathContext} from './native/business.mjs';
+import {toolFeedback} from './native/tool-feedback.mjs';
 import {taskForAgent} from './native/conversations.mjs';
 import {registerChatTools,projectStatus,chatAttachments} from './native/chat-tools.mjs';
 const display=text=>String(text??'').replace(/\b(?:MAND|REQ|TPL|SCORE|CLAR)[-_][A-Z0-9_-]+\b/gi,'').trim();
@@ -7,7 +8,7 @@ const statusTool='ooo_bidpliot_status';
 export const name='ooo-bidpliot-agent';export const inject=['tools','bidBusiness','agents','webServer','attachments','sessionQuery','subprocess','systemPrompt'];
 export const chatToolNames=[statusTool,'ooo_bidpliot_project','ooo_bidpliot_run','ooo_bidpliot_answer','ooo_bidpliot_read'];
 export function apply(ctx){
- const allowed=[...chatToolNames,...ctx.bidBusiness.toolNames,'read','read_image','write','edit','glob','grep','skill','ask_user_question','parse_document','task','prepare_review_documents'];
+ const allowed=[...chatToolNames,...ctx.bidBusiness.toolNames,'read','read_image','read_source','write','edit','glob','grep','skill','ask_user_question','parse_document','task','prepare_review_documents','select_evidence','save_review_report'];
  ctx.tools.presentAs('native');
  // The host chat treats relative Markdown links as local files. Use the
  // official Web runtime's loopback address, without exposing its auth token.
@@ -28,10 +29,10 @@ export function apply(ctx){
    const fiber=agent.ctx.inject(['tools','systemPrompt','subagents','agentLoop'],c=>{c.systemPrompt.context({name:'bid-project',order:900,text:()=>{
     const tid=taskForAgent(agent);if(!tid)return '';
     const project='当前项目：'+tid+'\n'+taskPathContext(tid);
-    if(!c.tools.get('docx_section_revise',agent))return project;
+    if(!c.tools.get('edit_docx',agent))return project;
     const children=c.subagents.config.maxActiveSubagents.get(),tools=c.agentLoop.config.maxParallelToolCalls.get();
     return project+'\nDSH 正文派发容量：'+Math.min(children,tools)+' 个独立任务/波（子代理激活上限 '+children+'，工具并行上限 '+tools+'）。';
-   }});c.tools.restrict({allow:allowed})});
+   }});c.systemPrompt.context({name:'bid-tool-recovery',order:901,required:true,text:()=>taskForAgent(agent)?toolFeedback(agent.session?.snapshotEvents?.()??[]):''});c.tools.restrict({allow:allowed})});
    installed.set(agent,fiber);return fiber;
   }finally{installing.delete(agent)}
  };

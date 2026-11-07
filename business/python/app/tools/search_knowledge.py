@@ -268,8 +268,7 @@ def search_references(query: str) -> str:
 
     Returns:
         素材块命中（标题+备注+来源文件+多区间行号+真实字数；含图片段的块标「含图 N 处」）与
-        精读指引；命中文件附全部块清单（该来源文件的能力全景）。**拷贝素材后必须调用
-        check_name_residue 扫描旧项目名/客户名残留（old_names 传来源文件名中的机构名）**。
+        精读指引；命中文件附全部块清单（该来源文件的能力全景）。复用素材时可按需调用 check_name_residue，结合当前完整 Markdown 提供 current_names；匹配仅作提示，不是完成门槛。
         写正文节时 docx 原件的块必须 docx_material_inject 按块 id 保真注入（元素级拷贝，
         可传 lines 只注入本节需要的行号区间；图片只有注入能带进正文——自写即丢），
         纯文本参考才自行改写。
@@ -296,7 +295,7 @@ def search_references(query: str) -> str:
             note = f"\n  备注：{b['note']}" if b.get('note') else ''
             img = _mt_image_count(f['file_name'], b.get('ranges'))
             img_bit = f'，含图 {img} 处' if img else ''
-            out.append(f"- 《{b['title']}》［素材块·拷贝修订候选，约 {b.get('chars') or 0:,} 字{img_bit}，区间 {_mt_ranges_str(b.get('ranges'))}］｜来源文件：{f['file_name']}{note}\n  摘录：{_mt_block_excerpt(f['file_name'], b.get('ranges'))}\n  引用键：{key}（拷贝后必须用 check_name_residue 扫旧名残留）")
+            out.append(f"- 《{b['title']}》［素材块·拷贝修订候选，约 {b.get('chars') or 0:,} 字{img_bit}，区间 {_mt_ranges_str(b.get('ranges'))}］｜来源文件：{f['file_name']}{note}\n  摘录：{_mt_block_excerpt(f['file_name'], b.get('ranges'))}\n  引用键：{key}（可按需核对历史项目名称，结合上下文判断）")
             ev.append({'key': key, 'file': f['file_name'], 'role': 'writing-reference', 'material': b['id'], 'title': b['title'], 'ranges': b.get('ranges'), 'review': 'user_curated'})
         if touched:
             db.mt_touch_blocks(touched)

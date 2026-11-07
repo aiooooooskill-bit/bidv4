@@ -1,76 +1,87 @@
 import ReactMarkdown,{type Components} from 'react-markdown';
 import {markdownPlugins,markdownText} from '../../shared/markdown.js';
-import {evidenceIds,evidenceReferenceIds,isCitationColumn,isEvidenceReferenceList,normalizeEvidenceId} from '../../shared/evidence-references.js';
-import {resolveEvidenceCitation,type EvidenceReference} from '../../shared/evidence-citation.js';
+import type {PluggableList} from 'unified';
 import type {Root,PhrasingContent,TableCell} from 'mdast';
-import type {DirectoryData} from '../lib/directoryTree';
-export const businessText=(text:string)=>text.replace(evidenceIds,'').replace(/\b(?:unknown|conflicting)\b/g,m=>m==='unknown'?'原文未明确':'原文存在冲突');
+import {isCitationColumn} from '../../shared/evidence-references.js';
+import {resolveEvidenceCitation,resolveEvidenceParagraph,type EvidenceReference} from '../../shared/evidence-citation.js';
 const evidenceLink='#evidence:';
-const evidenceColumns=/^(依据|原文依据)(?:\s*[（(][^）)]*[）)])?$/;
-
-/** 只展开编号本身，业务文字及 Markdown 格式留在原来的节点中。 */
-function evidenceCell(cell:TableCell,registry:DirectoryData['registry']){
- const citations:string[]=[];
- const resolve=(id:string):PhrasingContent=>{
-  const entry=registry?.[normalizeEvidenceId(id)],label=entry?.text?.trim();
-  if(!label)return {type:'text',value:'依据未关联，请核对文档来源'};
-  const citation=entry?.出处?.trim();
-  if(citation)citations.push(citation);
-  return {type:'text',value:label+(citation?`（出处：${citation}）`:'（出处未提供）')};
- };
- const raw=markdownText(cell);
- if(isEvidenceReferenceList(raw)){
-  const ids=evidenceReferenceIds(raw),missing=ids.filter(id=>!registry?.[id]?.text?.trim());
-  const values=ids.filter(id=>registry?.[id]?.text?.trim()).map(resolve);
-  if(missing.length)values.push({type:'text',value:`${missing.length} 项依据未关联，请核对文档来源`});
-  cell.children=values.flatMap((value,index)=>index?[{type:'break'} as PhrasingContent,value]:[value]);
- }
- else {
-  const replace=(node:PhrasingContent):PhrasingContent[]=>{
-   if(node.type==='text'||node.type==='inlineCode'){
-    const matches=[...node.value.matchAll(evidenceIds)];if(!matches.length)return [node];
-    const children:PhrasingContent[]=[];let at=0;
-    for(const match of matches){if(match.index>at)children.push({...node,value:node.value.slice(at,match.index)});children.push(resolve(match[0]));at=match.index+match[0].length}
-    if(at<node.value.length)children.push({...node,value:node.value.slice(at)});
-    return children;
-   }
-   if('children'in node)node.children=node.children.flatMap(child=>replace(child)) as typeof node.children;
-   return [node];
-  };
-  cell.children=cell.children.flatMap(replace);
- }
- return citations;
+const position=(ref:EvidenceReference)=>`L${ref.start}${ref.end===ref.start?'':`–L${ref.end}`}`;
+function evidenceLinks(references:EvidenceReference[]):PhrasingContent[]{
+ const unique=[...new Map(references.map(ref=>[ref.citation,ref])).values()];
+ return unique.flatMap((ref,index)=>{
+  const value=`依据 ${position(ref)}`;
+  const node:PhrasingContent=ref.source?{type:'link',url:evidenceLink+encodeURIComponent(ref.citation),title:ref.citation,children:[{type:'text',value}]}:{type:'text',value:value+'（来源未明确）'};
+  return index?[{type:'break'},node]:[node];
+ });
 }
-function appendEvidenceLinks(cell:TableCell,references:EvidenceReference[]){
- const citations=[...new Set(references.map(reference=>reference.citation))];
- for(const [index,citation] of citations.entries())cell.children.push({type:'break'},{type:'link',url:evidenceLink+encodeURIComponent(citation),children:[{type:'text',value:citations.length===1?'查看依据':`查看依据 ${index+1}`} ]});
+function citationText(node:any):string{
+ if(['code','inlineCode','link','linkReference','image','imageReference'].includes(node.type))return '';
+ if(node.type==='break')return '\n';
+ if(node.type==='text')return node.value;
+ return (node.children??[]).map(citationText).join('');
 }
-function reader(options:{registry?:DirectoryData['registry'];onEvidence?:boolean;sourceNames:string[]}){return(tree:Root)=>{
- let hidden=0;
- tree.children=tree.children.filter(node=>{if(node.type==='heading'){if(hidden&&node.depth<=hidden)hidden=0;const title=markdownText(node);if(/coverage\s*声明|来源标注|来源登记/.test(title)){hidden=node.depth;return false}if(/待澄清登记/.test(title))node.children=[{type:'text',value:'补充说明'}]}return !hidden});
+/** Preserve the complete document; only citation columns receive source actions. */
+function lineCitations(options:{onEvidence:boolean;sourceNames:string[]}){return(tree:Root)=>{
+ if(!options.onEvidence)return;
+ const headings:Array<{depth:number;readingRange:boolean;source:string|null}>=[];
+ let rootSource:string|null=null;
  const walk=(node:any)=>{
+  if(node.type==='heading'){
+   while(headings.length&&headings.at(-1)!.depth>=node.depth)headings.pop();
+   headings.push({depth:node.depth,source:headings.length?headings.at(-1)!.source:rootSource,readingRange:/^(?:[一二三四五六七八九十]+、\s*)?(?:coverage\s*声明|阅读范围|来源概况(?:与阅读范围)?|来源覆盖说明|来源说明)$/.test(markdownText(node).trim())});
+  }
   if(node.type==='table'){
    const headers=node.children[0].children.map((cell:TableCell)=>markdownText(cell).trim());
-   const anchors:(string|null)[]=headers.map(()=>null);
-   for(const row of node.children.slice(1))for(const [index,cell] of (row.children as TableCell[]).entries()){
-    const header=headers[index]??'',raw=markdownText(cell);
-    const citation=resolveEvidenceCitation(raw,isCitationColumn(header)?anchors[index]:null,options.sourceNames);
-    if(isCitationColumn(header))anchors[index]=citation.source;
-    const expanded=evidenceColumns.test(header)?evidenceCell(cell,options.registry):[];
-    if(options.onEvidence){
-     const references=[...citation.references,...expanded.flatMap(text=>resolveEvidenceCitation(text,null,options.sourceNames).references)];
-     appendEvidenceLinks(cell,references);
+   for(const [index,header] of headers.entries()){
+    if(!isCitationColumn(header))continue;
+    node.children[0].children[index].children=[{type:'text',value:/^(?:招标|投标|响应|审查|证明)/.test(header)?header:'依据'}];
+    let anchor:string|null=null;
+    for(const row of node.children.slice(1)){
+     const cell:TableCell|undefined=row.children[index];if(!cell)continue;
+     const raw=markdownText(cell),resolved=resolveEvidenceCitation(raw,anchor,options.sourceNames);
+     anchor=resolved.source;
+     if(!options.onEvidence)continue;
+     if(resolved.references.length)cell.children=evidenceLinks(resolved.references);
     }
    }
-   const removed=headers.map((header:string,index:number)=>/^(编号|ID|来源编号|理由来源)$/.test(header)?index:-1);
-   for(const row of node.children)row.children=row.children.filter((_:TableCell,index:number)=>!removed.includes(index));
   }
-  if(node.type==='text'||node.type==='code'||node.type==='inlineCode')node.value=businessText(node.value);
+  if(node.type==='paragraph'&&options.onEvidence&&!headings.some(heading=>heading.readingRange)){
+   const text=citationText(node),declaration=text.trim().match(/^(?:依据文件|来源文件)[：:]\s*(.+?)\s*$/);
+   if(declaration){
+    const name=declaration[1].trim(),matches=options.sourceNames.filter(source=>name===source||name===source+'.md');
+    const source=matches.length===1?matches[0]:null;
+    if(headings.length)headings[headings.length-1].source=source;else rootSource=source;
+   }
+   const references=resolveEvidenceParagraph(text,options.sourceNames,headings.length?headings.at(-1)!.source:rootSource);
+   if(references.length)node.children.push({type:'text',value:' '},...evidenceLinks(references));
+  }
   node.children?.forEach(walk);
  };
  walk(tree);
 }}
-export function MarkdownDocument({content,onEvidence,registry,sourceNames=[]}:{content:string;onEvidence?:(citation:string)=>void;registry?:DirectoryData['registry'];sourceNames?:string[]}){
- const components:Components={table:({children})=><div className="ly-table-scroll" role="region" aria-label="文档表格" tabIndex={0}><table>{children}</table></div>,a:({href,children})=>href?.startsWith(evidenceLink)?<button className="ly-text-button ly-evidence-button" onClick={()=>onEvidence?.(decodeURIComponent(href.slice(evidenceLink.length)))}>{children}</button>:<a href={href} target="_blank" rel="noreferrer">{children}</a>,img:({alt})=><span className="ly-image-note">图片说明：{alt||'请查看原件'}</span>};
- return <div className="ly-markdown"><ReactMarkdown skipHtml remarkPlugins={[...markdownPlugins,[reader,{registry,onEvidence:!!onEvidence,sourceNames}]]} components={components}>{content}</ReactMarkdown></div>
+
+export interface EvidenceBinding {line:number;column:number;paragraph_hash?:string;references:Array<{id:string;citation:string;start:number;end:number}>}
+function boundCitations(options:{bindings:EvidenceBinding[]}){return(tree:Root)=>{
+ const links=(bound:EvidenceBinding):PhrasingContent[]=>bound.references.flatMap((ref,index)=>{
+  const link:PhrasingContent={type:'link',url:evidenceLink+ref.id,title:ref.citation,children:[{type:'text',value:`依据 L${ref.start}${ref.start===ref.end?'':`–L${ref.end}`}`}]};
+  return index?[{type:'break' as const},link]:[link];
+ });
+ const walk=(node:any)=>{
+  if(node.type==='table')for(const row of node.children.slice(1))for(const [column,cell] of row.children.entries()){
+   const bound=options.bindings.find(b=>!b.paragraph_hash&&b.line===cell.position?.start.line&&b.column===column);
+   if(bound)cell.children=links(bound);
+  }
+  if(node.type==='paragraph'){
+   const bound=options.bindings.find(b=>b.paragraph_hash&&b.line===node.position?.start.line);
+   if(bound)node.children.push({type:'text',value:' '},...links(bound));
+  }
+  node.children?.forEach(walk);
+ };walk(tree);
+}}
+export function MarkdownDocument({content,onEvidence,sourceNames=[],imageUrl,boundEvidence=true,evidenceBindings=[]}:{content:string;onEvidence?:(citation:string)=>void;sourceNames?:string[];imageUrl?:(src:string)=>string|null;boundEvidence?:boolean;evidenceBindings?:EvidenceBinding[]}){
+ const plugins:PluggableList=[...markdownPlugins];
+ if(boundEvidence)plugins.push([boundCitations,{bindings:evidenceBindings}]);
+ else plugins.push([lineCitations,{onEvidence:!!onEvidence,sourceNames}]);
+ const components:Components={table:({children})=><div className="ly-table-scroll" role="region" aria-label="文档表格" tabIndex={0}><table>{children}</table></div>,a:({href,title,children})=>href?.startsWith(evidenceLink)?<button className="ly-text-button ly-evidence-button" title={title??undefined} onClick={()=>onEvidence?.(decodeURIComponent(href.slice(evidenceLink.length)))}>{children}</button>:<a href={href} title={title} target="_blank" rel="noreferrer">{children}</a>,img:({alt,src})=>{const url=src&&imageUrl?.(src);return url?<img src={url} alt={alt??''} loading="lazy"/>:<span className="ly-image-note">图片说明：{alt||'请查看原件'}</span>}};
+ return <div className="ly-markdown"><ReactMarkdown skipHtml remarkPlugins={plugins} components={components}>{content}</ReactMarkdown></div>
 }

@@ -16,13 +16,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 from . import artifact_store, config, db
-from .promises import promise_rows
 from .tools import body_contract, docx_ops
 
 # 注意：assemble_tender 在 tools/__init__ 里被同名 @tool 对象遮蔽，私有函数须走模块路径
-from .tools.assemble_tender import _norm_id
 from .tools.search_knowledge import _mt_image_count, _mt_ranges_str
-from .tools.validate_body import _parse_guide_rows
 from .services import build_state
 from .services.errors import BusinessError
 
@@ -99,64 +96,9 @@ def _match_leaf(needle: str, leaves: list[tuple[str, str, str]]) -> tuple[str, s
     return vol, title, delivery
 
 
-def _guide_row(
-    task_id: str, content: dict, vol: str, title: str
-) -> tuple[list[str], dict[str, int]] | None:
-    """匹配叶子的指引行 (cells, 列名→下标)；无指引文件或无对应行返回 None。
-
-    多册时指引「节」列按完整「原册名/标题」匹配，不猜斜杠的分隔位置。
-    """
-    p = artifact_store.work_dir(task_id) / body_contract.GUIDE_RELPATH
-    try:
-        guide_text = p.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    multi = body_contract.multi_volume(content)
-    expected = f'{vol}/{title}' if multi else title
-    for _lineno, cells, cols in _parse_guide_rows(guide_text):
-        if cells[cols["节"]].strip() == expected:
-            return cells, cols
-    return None
-
-
-def _requirement_lines(cells: list[str], cols: dict[str, int], registry: dict) -> tuple[list[str], bool]:
-    """依据列 ID → 「要求原文+出处」行（编号解析后即弃）；返回 (行, 是否含格式件)。"""
-    key = cols.get("依据")
-    raw = cells[key].strip() if key is not None and key < len(cells) else ""
-    ids = build_state.guide_reference_ids(raw)
-    has_tpl = False
-    for i in ids:
-        e = registry.get(i)
-        text = str((e or {}).get("text") or "").strip()
-        if not text:
-            raise BusinessError(422, f'指引依据 {i} 未关联到可信来源，请先核对写作指引')
-        if str((e or {}).get("type") or "") == "模板":
-            has_tpl = True
-    def expand(match):
-        entry = registry[_norm_id(match.group().upper())]
-        source = str(entry.get('出处') or '').strip() or '—'
-        details = '\n'.join(str(entry[k]) for k in ('评分要点', '原文依据') if entry.get(k))
-        return f"{entry['text']}（出处：{source}）" + ('\n' + details if details else '')
-    basis = build_state.GUIDE_REFERENCE_RE.sub(expand, raw)
-    return ([f'- {basis}'] if basis and basis not in ('—', '-') else []), has_tpl
-
-
-def _promise_lines(task_id: str) -> list[str]:
-    """承诺清单「事项|值|说明」全部行（派发契约：承诺值必须随派发全量送达）。"""
-    p = artifact_store.work_dir(task_id) / body_contract.PROMISE_RELPATH
-    try:
-        content = p.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
-    out: list[str] = []
-    for row in promise_rows(content)[0]:
-        if not row.item or not row.value:
-            continue
-        line = f"- {row.item}：{row.value}"
-        if row.note and row.note != "—":
-            line += f"（{row.note}）"
-        out.append(line)
-    return out
+def _preparation_markdown(task_id: str, relative: str) -> str:
+    path = artifact_store.work_dir(task_id) / relative
+    return path.read_text(encoding='utf-8') if path.is_file() else ''
 
 
 def _sibling_lines(
@@ -209,8 +151,7 @@ def _material_lines(mat: str) -> list[str] | None:
     块是拷贝授权范围非注入原子，写手据此 read_file 精读后挑本节要用的
     行号区间（docx_material_inject 传 lines）。素材列无任何 blk id
     （【缺】/—）返回 None，调用方维持旧行；查不到的 id 以失效提示降级
-    （写手自行检索）。来源文件名必须随行——改写后 check_name_residue 扫
-    旧机构名的 old_names 取自它。
+    （写手自行检索）。来源文件名随行，供按需核对可能的旧项目名称。
     """
     ids = [t for t in re.split(r"[、,，;；\s]+", mat) if t.startswith("blk_")]
     if not ids:
@@ -240,82 +181,16 @@ def _material_lines(mat: str) -> list[str] | None:
 
 
 _GAP_COL_KEYS = ("缺口", "备注")  # 指引缺口列表头名变体（契约名「缺口/备注」）
-_BARE_ID_RE = re.compile(r"(?:MAND|TPL|REQ|SCORE)-\d+")
-
-# 原件定位：标记与核心名提取（2026-09-10）。标记=附件N/附表N/表N（限 1-3 位
-# 数字、后不接年月日防「报表2026年」误报）；核心名=剥标记与全部标点空白。
-_LOC_MARK_RE = re.compile(r"(?:附件|附表|表)\s*(\d{1,3})(?![0-9年月日])")
-_LOC_NOISE_RE = re.compile(r"[\s（）()【】\[\]：:、，,。．.；;！!？?\-—_/·]+")
-
-
-def _core_name(s: str) -> tuple[str, tuple[str, ...]]:
-    """标题 → (清洗核心名, 标记元组)：匹配比较用的稳定键。"""
-    marks = tuple(re.sub(r"\s+", "", m.group(0)) for m in _LOC_MARK_RE.finditer(s))
-    core = _LOC_NOISE_RE.sub("", _LOC_MARK_RE.sub("", s))
-    return core, marks
-
-
-def _source_location_line(task_id: str, leaf_title: str) -> str | None:
-    """节名 → 「原件定位」行：在全部已解析来源的 outline.json 标题树里唯一定位
-    该节对应的原件区段（2026-09-10）。
-
-    动因：格式跟随/格式件节的写手此前要自己找「附件14」在哪——grep outline +
-    读原文试探，实测最重节 71 轮里约 40 轮在找位置。匹配保守：标记（附件N/
-    表N）双现且核心相容，或清洗核心名全等；跨全部文件唯一命中才带行，0 命中
-    或歧义返回 None（宁可不带——定位错比不带更糟）。同文件内相邻（间距 ≤2 行）
-    的命中合并区间（「表1：报价表」标题壳与正文条目两节点的常见形态）。
-    """
-    core_leaf, marks_leaf = _core_name(leaf_title)
-    if not core_leaf and not marks_leaf:
-        return None
-    pdir = artifact_store.work_dir(task_id) / "parse"
-    if not pdir.is_dir():
-        return None
-    hits: list[tuple[str, str, int, int]] = []  # (文件名, 条目标题, 起, 止)
-    for outline_path in sorted(pdir.glob("*/*.outline.json")):
-        try:
-            tree = json.loads(outline_path.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, ValueError):
-            continue
-        fname = outline_path.name[: -len(".outline.json")]
-        stack = list(tree) if isinstance(tree, list) else []
-        while stack:
-            n = stack.pop()
-            if not isinstance(n, dict):
-                continue
-            title = str(n.get("标题") or "")
-            s, e = n.get("start_line") or 0, n.get("end_line") or 0
-            if title and isinstance(s, int) and isinstance(e, int) and s and e:
-                core_e, marks_e = _core_name(title)
-                shared = set(marks_leaf) & set(marks_e)
-                if shared and (not core_leaf or not core_e or core_leaf in core_e or core_e in core_leaf):
-                    hits.append((fname, title, s, e))
-                elif core_leaf and core_e and core_leaf == core_e:
-                    hits.append((fname, title, s, e))
-            stack.extend(n.get("children") or [])
-    if not hits:
-        return None
-    by_file: dict[str, list[tuple[str, int, int]]] = {}
-    for fname, title, s, e in hits:
-        by_file.setdefault(fname, []).append((title, s, e))
-    spans: list[tuple[str, str, int, int]] = []
-    for fname, items in by_file.items():
-        items.sort(key=lambda x: x[1])
-        first, cur_s, cur_e = items[0]
-        for title, s, e in items[1:]:
-            if s - cur_e <= 2:
-                cur_e = max(cur_e, e)
-            else:
-                spans.append((fname, first, cur_s, cur_e))
-                first, cur_s, cur_e = title, s, e
-        spans.append((fname, first, cur_s, cur_e))
-    if len(spans) != 1:
-        return None  # 跨文件或同文件多处命中：歧义不带
-    fname, title, s, e = spans[0]
-    return (
-        f"原件定位：{fname} L{s}-L{e}（{title}）——docx_source_inject 的 lines 参数"
-        "直接用此区间；核对原文可按同区间 read_file 解析 md"
-    )
+def _source_location_line(content: dict, volume: str, title: str) -> str | None:
+    """Return only the exact evidence attached to this directory node."""
+    matches = [node for doc in content.get('response_documents', [])
+               if body_contract.document_name(doc) == volume
+               for node in body_contract._iter_nodes(doc.get('directory', []))
+               if body_contract.section_identity(node) == title]
+    if len(matches) != 1:
+        raise BusinessError(409, '目录节点不存在或不唯一，请重新读取当前目录')
+    raw = str(matches[0].get('依据') or '').strip()
+    return f'原件定位：{raw}；先回查该原文范围，按真实模板定位注入。' if raw else None
 
 
 def _gap_lines(cells: list[str], cols: dict[str, int]) -> str | None:
@@ -335,7 +210,7 @@ def _gap_lines(cells: list[str], cols: dict[str, int]) -> str | None:
     raw = cells[idx].strip()
     if not raw or raw in ("—", "无"):  # 「无」=中文指引常见占位，非内容
         return None
-    text = _BARE_ID_RE.sub("", raw)
+    text = raw
     text = re.sub(r"\s+", " ", text).strip()
     text = re.sub(r"[（(]\s*[、，;；]?\s*[）)]", "", text)  # 删编号后残留的空括号
     return text or None
@@ -372,10 +247,22 @@ def dispatch_targets(desc: str, task_id: str) -> list[SectionTarget]:
         return []
     leaves = body_contract.body_nodes_for_task(task_id, content)
     titles = sorted({body_contract.sanitize_name(title) for _, title, _ in leaves}, key=len, reverse=True)
+    qualified = sorted(((f'{vol}/{body_contract.sanitize_name(title)}', (vol, title, delivery))
+                        for vol, title, delivery in leaves), key=lambda item: len(item[0]), reverse=True)
     targets = []
     while first:
         # Consume complete known titles before treating punctuation as a task
         # separator: e.g. 附件1、身份证明 or 数据范围、更新频率与质量保障.
+        qualified_match = next(((name, item) for name, item in qualified if first.startswith(name)
+                                and (not first[len(name):].lstrip() or _MULTI_SEP_RE.match(first[len(name):].lstrip()))), None)
+        if qualified_match:
+            name, match = qualified_match
+            first = first[len(name):]
+            target = _section_target(match, content)
+            if target.rel not in {t.rel for t in targets}:
+                targets.append(target)
+            first = _MULTI_SEP_RE.sub('', first.lstrip(), count=1).strip()
+            continue
         exact = None
         for title in titles:
             if first.startswith(title):
@@ -388,7 +275,7 @@ def dispatch_targets(desc: str, task_id: str) -> list[SectionTarget]:
         else:
             match = _MULTI_SEP_RE.search(first)
             needle, first = (first[:match.start()], first[match.start():]) if match else (first, '')
-        match = _match_leaf(_needle(needle), leaves)
+        match = _match_leaf(needle if exact else _needle(needle), leaves)
         if match is None:
             return []
         target = _section_target(match, content)
@@ -417,6 +304,19 @@ def _section_context_lines(task_id: str, target: SectionTarget, revision: bool) 
         target.vol, target.title, target.delivery, target.rel, target.content,
     )
     lines: list[str] = []
+    exists = (artifact_store.work_dir(task_id) / rel).is_file()
+    lines.append('派发时本节文件已存在：先读取现稿，禁止重复创建。' if exists else
+                 '派发时本节文件不存在；本轮为修订，请报告缺失，不创建或改写。' if revision else
+                 '派发时本节文件尚不存在：先调用 docx_section_create 创建，不要先调用 docx_section_read。')
+    matching = [node for doc in content.get('response_documents', [])
+                if body_contract.document_name(doc) == vol
+                for node in body_contract._iter_nodes(doc.get('directory', []))
+                if body_contract.section_identity(node) == title]
+    if len(matching) != 1:
+        raise BusinessError(409, '目录节点不存在或不唯一，请重新读取当前目录')
+    display_title = matching[0]['目录名称']
+    if display_title != title:
+        lines.append(f'本节显示标题：{display_title}。建节时 title 使用此显示标题；章节标识仅用于定位和文件路径，不写入正文。')
     req_lines: list[str] = []
     has_tpl = False
     mode = ""
@@ -424,21 +324,10 @@ def _section_context_lines(task_id: str, target: SectionTarget, revision: bool) 
     fig = ""
     gap = None
     loc = None
-    guide = _guide_row(task_id, content, vol, title)
-    if guide is not None:
-        cells, cols = guide
-        req_lines, has_tpl = _requirement_lines(cells, cols, build_state.guide_registry(task_id) or {})
-        mode = cells[cols["模式"]].strip() if "模式" in cols else ""
-        if "素材" in cols and cols["素材"] < len(cells):
-            mat = cells[cols["素材"]].strip()
-        # 图示列（2026-09-14 表格通道批）：计划先行——写手按清单逐项产出，
-        # validate_body 节级对账；旧指引无此列=空串零影响
-        fig = cells[cols["图示"]].strip() if "图示" in cols and cols["图示"] < len(cells) else ""
-        gap = _gap_lines(cells, cols)
     try:
-        loc = _source_location_line(task_id, title)
-    except Exception:
-        logger.debug("派发拼装：原件定位解析失败，跳过该行", exc_info=True)
+        loc = _source_location_line(content, vol, title)
+    except BusinessError:
+        raise
 
     if mode and mode != "—":
         lines.append(f"既有写作模式（仅供核对，不构成本轮生成要求）：{mode}" if revision else f"写作模式：{mode}")
@@ -450,7 +339,7 @@ def _section_context_lines(task_id: str, target: SectionTarget, revision: bool) 
     if fig_items:
         lines.append('既有图示规划（仅供核对与汇报，不构成本轮新增图表授权）：' if revision else
                      '本节图示清单（指引计划，逐项产出，收尾对账——类型:主题；'
-                     '表=建节 body 的 table 块、分层/辐射/甘特/流程=docx_diagram_insert'
+                     '表=建节 markdown 表格、分层/辐射/甘特/流程=docx_diagram_insert'
                      '（流程 kind=flow）、原型=docx_html_figure（内联样式 HTML））：')
         lines.append("、".join(fig_items))
     if req_lines:
@@ -480,7 +369,7 @@ def _section_context_lines(task_id: str, target: SectionTarget, revision: bool) 
                      '公司材料与缺口（指引缺口列原文；【知识库】=知识库命中的公司事实，'
                      '证书数字照抄不得改写；【缺】=库里没有，加批注待办，禁止编造）：')
         lines.append(gap)
-    return f"DOCX工具path：{rel}；validate_body.section：{rel}；文件工具路径：{artifact_store.work_dir(task_id).parent}/work/{rel}", lines
+    return f"DOCX工具path：{rel}；validate_body.section：{rel}；文件工具路径：work/{rel}", lines
 
 
 def build_enriched_description(desc: str, task_id: str) -> str | None:
@@ -512,12 +401,12 @@ def build_enriched_description(desc: str, task_id: str) -> str | None:
             out = [
                 desc.strip(),
                 f"{_ENRICH_MARK}：本节派发上下文（程序自动生成，直接使用；"
-                "无需再读 写作指引/关键事实与承诺，也无需 check_pipeline_state）。"
-                "开工纪律：当前任务绝对路径、输出路径、要求原文与出处、承诺值、素材名片"
+                "写作指引与承诺原文在下方，也无需 check_pipeline_state）。"
+                "开工纪律：项目相对路径、输出路径、要求原文与出处、承诺值、素材名片"
                 "**全部已在下方**——开局禁止 ls/glob 探测目录，禁止检索或使用 "
                 "REQ/MAND/SCORE/TPL 内部编号（要求已按原文解析给出，编号不在你的语境），"
                 + start,
-                f"当前任务绝对路径：{artifact_store.work_dir(task_id).parent}",
+                "当前工作目录为项目目录，普通文件工具使用 work/ 相对路径",
                 path_line,
                 # 天级日期（写手子代理不继承任务上下文块拿不到日期，模型自编日期
                 # 不可信——封面/投标函等落款用这行；单日内字节稳定，前缀缓存无伤）
@@ -529,12 +418,11 @@ def build_enriched_description(desc: str, task_id: str) -> str | None:
                 desc.strip(),
                 f"{_ENRICH_MARK}：本任务派发上下文（程序自动生成，直接使用；本任务"
                 f"共 {len(targets)} 节，**逐节完成**——每节独立走 {chain}"
-                "validate_body 自查，全部节完成才收尾；无需再读 写作指引/关键事实"
-                "与承诺，也无需 check_pipeline_state）。开工纪律：当前任务绝对路径、各节"
+                "validate_body 自查，全部节完成才收尾；写作指引与承诺原文在下方，也无需 check_pipeline_state）。开工纪律：项目相对路径、各节"
                 "输出路径、要求原文与出处、承诺值、素材名片**全部已在下方**——开局"
                 "禁止 ls/glob 探测目录，禁止检索或使用 REQ/MAND/SCORE/TPL 内部编号"
                 "（要求已按原文解析给出，编号不在你的语境），直接从第一节开工",
-                f"当前任务绝对路径：{artifact_store.work_dir(task_id).parent}",
+                "当前工作目录为项目目录，普通文件工具使用 work/ 相对路径",
                 f"今天日期：{date.today().isoformat()}",
             ]
             for i, t in enumerate(targets, 1):
@@ -542,12 +430,10 @@ def build_enriched_description(desc: str, task_id: str) -> str | None:
                 out.append(f"【第 {i} 节：{t.title}】")
                 out.append(path_line)
                 out.extend(ctx_lines)
-        promises = _promise_lines(task_id)
-        out.append("承诺清单全部值（承诺类数字只能用这里）：")
-        out.extend(
-            promises
-            or ["（清单文件缺失或为空——本轮仅在摘要记录，不补写或新增批注）" if revision else "（清单文件缺失或为空——缺项一律用 docx_comment_add 加批注（锚定相关段落）带回，不得编造）"]
-        )
+        guide = _preparation_markdown(task_id, body_contract.GUIDE_RELPATH)
+        promises = _preparation_markdown(task_id, body_contract.PROMISE_RELPATH)
+        out.extend(['当前完整写作指引 Markdown（结合本节理解，不假设固定表头）：', guide or '未提供',
+                    '当前完整关键事实与承诺 Markdown（按原文使用，未确认的值不得编造）：', promises or '未提供'])
         sibs = _sibling_lines(
             task_id, targets[0].content, [t.vol for t in targets], {t.title for t in targets}
         )
@@ -557,7 +443,7 @@ def build_enriched_description(desc: str, task_id: str) -> str | None:
         parsed = sorted(p.resolve() for p in (artifact_store.work_dir(task_id) / 'parse').glob('*/*.md') if p.is_file())
         if parsed:
             out.append('本任务实际解析稿路径（read直接使用，不要从来源名推测解析文件名；按上述出处行号局部读取）：')
-            out.extend(str(p) for p in parsed)
+            out.extend(str(p.relative_to(artifact_store.work_dir(task_id).parent)) for p in parsed)
         if action.get('instruction'):
             out.extend(['本轮页面原始要求（不能因派发摘要省略而丢失；仅在当前已分配章节内执行，主线程事项不由写手重复；后续用户明确修正优先）：', action['instruction']])
         if read_only:

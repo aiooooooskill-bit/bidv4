@@ -10,5 +10,5 @@ export function isEvidenceReferenceList(text){
  return evidenceReferenceIds(text).length>0&&text.replace(evidenceIds,'').replace(/[\s、,，;；/（）()\[\]【】]/g,'')==='';
 }
 export function isCitationColumn(header){
- return /^(出处|来源|原文出处(?:线索)?|原文依据)(?:\s*[（(][^）)]*[）)])?$/.test(header.trim());
+ return /^(?:(?:招标|投标|响应|审查|证明|行号|条款)(?:文件|原文|要求|事实)?)?(依据|出处|来源|原文出处(?:线索)?|原文依据)(?:\s*[（(][^）)]*[）)])?$/.test(header.trim());
 }

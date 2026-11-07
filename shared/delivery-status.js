@@ -6,7 +6,7 @@ export function deliveryReady(flow) {
     !!flow.volume_states.length && flow.volume_states.every(v=>v.status==='ready');
 }
 
-export const actionNames={analyse:'招标解读',outline:'投标目录',guide:'写作指引',promises:'关键事实与承诺',body:'章节生成',revise:'章节修改',build:'制作与合册',review:'标书审查'};
+export const actionNames={discover:'采购包识别',analyse:'招标解读',outline:'投标目录',guide:'写作指引',promises:'关键事实与承诺',body:'章节生成',revise:'章节修改',build:'制作与合册',review:'标书审查'};
 
 export function manualDirectoryCurrent(flow, action) {
   return !!flow.directory?.user_input_version && flow.directory.user_input_version===flow.input_versions.outline &&

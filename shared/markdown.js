@@ -2,8 +2,18 @@ import {unified} from 'unified';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
 import {decodeString} from 'micromark-util-decode-string';
+import {gfmTable} from 'micromark-extension-gfm-table';
+import {gfmTableFromMarkdown} from 'mdast-util-gfm-table';
 
 export const markdownPlugins=[[remarkGfm,{singleTilde:false}]];
+// The source view needs literal positions. GFM's www autolink transform loses
+// positions for the URL and subsequent text; CommonMark + tables retains them.
+function sourceTables(){
+ const data=this.data();
+ (data.micromarkExtensions??=[]).push(gfmTable());
+ (data.fromMarkdownExtensions??=[]).push(gfmTableFromMarkdown());
+}
+export const sourceMarkdownPlugins=[sourceTables];
 const parser=unified().use(remarkParse).use(markdownPlugins);
 export const parseMarkdown=content=>parser.parse(content);
 export function markdownText(node){
@@ -19,7 +29,11 @@ export function markdownSourceMap(node,content){
  const append=(value,offsets)=>{text+=value;for(const position of offsets)positions.push(position)};
  const walk=n=>{
   if(n.type==='text'){
-   const start=n.position.start.offset,raw=content.slice(start,n.position.end.offset);
+   // GFM autolinks can synthesize text nodes without a source span. They
+   // cannot safely provide edit coordinates; retain the original Markdown.
+   const start=n.position?.start.offset,end=n.position?.end.offset;
+   if(start===undefined||end===undefined)return;
+   const raw=content.slice(start,end);
    let value='',offsets=[],at=0;
    const add=(decoded,a,b)=>{value+=decoded;for(let i=0;i<decoded.length;i++)offsets.push({start:start+a,end:start+b})};
    for(const match of raw.matchAll(/\\[!-/:-@[-`{-~]|&(?:#(?:\d{1,7}|x[\da-f]{1,6})|[\da-z]{1,31});/gi)){

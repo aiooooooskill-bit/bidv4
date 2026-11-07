@@ -1,6 +1,27 @@
 """Word/WPS 原生多级标题编号；显示前缀仅用于目录缓存，不写入标题正文。"""
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
+import re
+
+
+_HEADING_PREFIX = re.compile(r'^(?:第[一二三四五六七八九十百\d]+章\s*|[一二三四五六七八九十]+、\s*|（[一二三四五六七八九十]+）\s*|\d{1,2}(?:\.\d+)+[ \u3000]+|\d{1,2}[.．、)）][ \u3000]+|\d{1,2}[ \u3000]+)')
+
+
+def strip_heading_prefix(paragraph):
+    """Remove an explicit heading number across runs, leaving non-heading text intact."""
+    runs = list(paragraph.iter(qn('w:t')))
+    text = ''.join(node.text or '' for node in runs)
+    match = _HEADING_PREFIX.match(text)
+    if not match or not text[match.end():].strip():
+        return
+    remaining = match.end()
+    for node in runs:
+        value = node.text or ''
+        consumed = min(remaining, len(value))
+        node.text = value[consumed:]
+        remaining -= consumed
+        if not remaining:
+            break
 
 
 def child(parent, tag, **attributes):
@@ -100,8 +121,10 @@ class HeadingNumbering:
                 level = style_levels.get(style.get(qn('w:val'))) if style is not None else None
                 if level is None:
                     continue
+                if depth:
+                    strip_heading_prefix(paragraph)
                 text = ''.join(t.text or '' for t in paragraph.iter(qn('w:t'))).strip()
-                if self.scheme == 'none' or depth < 2 or level not in (3, 4) or self_numbered.match(text):
+                if self.scheme == 'none' or not depth or level <= depth or level > 4 or self_numbered.match(text):
                     assign(paragraph, 0, level)
                     continue
                 self.heading(paragraph, level)
