@@ -187,7 +187,9 @@ def compose(tid, session, skeleton, scores, materials, modules=(), templates=())
             raw = text[number - 1]
             title = clean_title(raw)
             if not title and _lead_part(raw):
-                top, styles, owner = open_part(_lead_part(raw), _ref(part.source, number)), [], None
+                # A lead-in naming the volume itself introduces that volume's own list.
+                if _lead_part(raw) != part.volume.strip():
+                    top, styles, owner = open_part(_lead_part(raw), _ref(part.source, number)), [], None
                 continue
             if not title or title in index:
                 if raw.strip():
@@ -203,6 +205,8 @@ def compose(tid, session, skeleton, scores, materials, modules=(), templates=())
                 found = _template(raw, title, headings, (part.start, part.end))
                 if found:
                     item.update(kind='格式件', template=[_ref(part.source, *found)])
+                elif re.search('复印件|扫描件|影印件', raw):
+                    item['kind'] = '证明'
                 index[title] = item
             style = _style(raw)
             if style not in styles:
