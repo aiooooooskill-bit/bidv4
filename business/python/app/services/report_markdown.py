@@ -26,8 +26,23 @@ def model_markdown(content,mode='analysis',documents=None):
         if len(candidates)!=1:raise BusinessError(422,'依据文件名无法唯一对应当前来源及角色：'+match['filename'])
         return f'd{candidates[0]}L{match["start"]}'+(f'-L{match["end"]}' if match['end'] else '')
     lines=content.splitlines(keepends=True);tokens=parse_markdown(content)
-    if any(token.type in ('html_block','inline') and re.fullmatch(r'(?:\s*</(?:content_md|function|tool_call)>)+\s*',token.content,re.I) for token in tokens):
-        raise BusinessError(422,'content_md含独立的工具协议结束标签，不属于业务MD；只移除这些标签，完整保留业务表格、文字说明及依据，不重写已正确内容')
+    closing_tags=re.compile(r'(?:\s*</(?:content_md|function|tool_call)>)+\s*',re.I)
+    protocol_tokens=[token for token in tokens if token.type in ('html_block','inline') and closing_tags.fullmatch(token.content)]
+    if protocol_tokens:
+        # A tool envelope can leave bare closing tags after the Markdown.
+        # Only remove a suffix made of those standalone tokens and whitespace.
+        # Embedded literals, fenced examples and review input are untouched.
+        suffix_lines={line for token in protocol_tokens if token.map
+                      and closing_tags.fullmatch(''.join(lines[slice(*token.map)]))
+                      for line in range(*token.map)}
+        end=len(lines)
+        while end and (not lines[end-1].strip() or end-1 in suffix_lines):
+            end-=1
+        if mode!='analysis' or any(not token.map or token.map[0]<end for token in protocol_tokens):
+            raise BusinessError(422,'content_md含独立的工具协议结束标签，不属于业务MD；只移除这些标签，完整保留业务表格、文字说明及依据，不重写已正确内容')
+        lines=lines[:end]
+        content=''.join(lines)
+        tokens=parse_markdown(content)
     headings=[];title=None;consumed=set();tables=[];errors=[]
     for i,token in enumerate(tokens):
         if token.type!='heading_open' or not token.map:continue
