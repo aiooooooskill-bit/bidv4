@@ -19,6 +19,8 @@ _CHECK = re.compile(r'^[【\[]\s*([√✓☑xX]?)\s*[】\]]\s*')
 _TAIL = re.compile(r'(?:[（(][^（）()]*[）)]|[；;。，,、\s])+$')
 _ANNEX = re.compile(r'附件\s*[一二三四五六七八九十百\d]+')
 _QUOTES = '《》「」【】'
+_SEPARATE = re.compile(r'分别|单独|独立|分开|各自')
+_OPTIONAL = re.compile(r'可分册|可以分册|可分别|可以分别|可单独|可以单独')
 _LEAD_IN = re.compile(r'以下|如下|包括|组成')
 _STYLES = (('paren-cn', r'[（(][一二三四五六七八九十]+[）)]'), ('paren-num', r'[（(]\d+[）)]'),
            ('cn', r'[一二三四五六七八九十]+[、.．]'), ('num-num', r'\d+[.．]\d+'), ('num', r'\d+[、.．)）]'),
@@ -30,6 +32,7 @@ class Skeleton(BaseModel):
     source: int = Field(default=1, ge=1, description='来源编号，d1 填 1')
     start: int = Field(ge=1, description='组成清单第一项所在行号')
     end: int = Field(ge=1, description='组成清单最后一项所在行号')
+    separate_at: int | None = Field(default=None, ge=1, description='原文强制要求该册单独成文、单独装订或单独上传的条款所在行号；只写可分册或没有强制要求时不填')
     part: str = Field(default='', description='原文把该册分为几个部分并分别列清单时，填这段清单所属部分的名称；否则不填')
 
 
@@ -83,6 +86,9 @@ def clean_title(line):
         text = text[check.end():]
     text = strip_title_number(text)
     if text.endswith(('：', ':')) and _LEAD_IN.search(text):
+        return ''
+    # A sentence describing what the file consists of is not itself an entry.
+    if re.search(r'由.{2,40}组成', text):
         return ''
     head = re.split('[：:]', text, maxsplit=1)[0].strip()
     if len(head) >= 2 and head not in ('其他', '其它'):
@@ -159,6 +165,23 @@ def compose(tid, session, skeleton, scores, materials, modules=(), templates=())
         if any(number > len(texts[source - 1]) for number in numbers):
             raise ValueError(f'd{source} 共 {len(texts[source - 1])} 行，行号超出范围')
         return texts[source - 1]
+
+    # Volumes are separate files only where the tender demands it; otherwise they are parts of one file.
+    def demanded(part):
+        if not part.separate_at:
+            return False
+        clause = lines(part.source, part.separate_at)[part.separate_at - 1]
+        return bool(_SEPARATE.search(clause)) and not _OPTIONAL.search(clause)
+
+    volumes = list(dict.fromkeys(part.volume.strip() for part in skeleton))
+    kept = {part.volume.strip() for part in skeleton if demanded(part)}
+    merged = [name for name in volumes if name not in kept]
+    if len(volumes) > 1 and len(merged) > 1:
+        skeleton = [part if part.volume.strip() in kept else
+                    part.model_copy(update={'volume': '响应文件', 'part': part.part.strip() or part.volume.strip()})
+                    for part in skeleton]
+    else:
+        merged = []
 
     files, index, skipped = {}, {}, []
     for part in skeleton:
@@ -351,6 +374,7 @@ def compose(tid, session, skeleton, scores, materials, modules=(), templates=())
     value = outline_contract._load(tid)
     draft = outline_requirements.scaffold(outline_requirements.compilation_rows(tid, value['compilation']))
     outline = [re.sub(r'\s*::.*$', '', line) for line in draft.splitlines() if line.strip() and line != '## 目录']
-    return {**result, 'saved': True, 'outline': outline, 'skipped_lines': skipped, 'unplaced_modules': unplaced_modules,
+    return {**result, 'saved': True, 'outline': outline, 'skipped_lines': skipped,
+            **({'merged_volumes': merged, 'merged_reason': '原文没有强制要求这些册单独成文，已合成一册并各作为一个部分'} if merged else {}), 'unplaced_modules': unplaced_modules,
             **({'modules_under': writable} if unplaced_modules else {}),
             'next': '目录编排已保存并通过校验。核对 outline 后调用 assemble_tender 发布'}
