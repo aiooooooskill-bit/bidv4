@@ -14,11 +14,14 @@ export interface EditNode {
   交付形态?: string
   归位理由?: string
   节点概述?: string
+  要求编号?: string[]
+  会计年度?: string
   _id?: string
 }
 
 export interface EditDoc {
   name?: string
+  file_id?: string
   scope?: string
   directory?: EditNode[]
 }
@@ -27,6 +30,7 @@ export interface EditDoc {
  *  非树字段原样保留）。契约模型见 sidecar contracts/tender_directory.py。 */
 export interface DirectoryData {
   response_documents?: EditDoc[]
+  delivery_checklist?: Array<{编号:string;类型:string;事项:string;位置:string;适用:string;说明:string;依据:string}>
   meta?: Record<string, string>
   warning?: string
   /** 章节编号格式（合册按目录树序自动编号时读取；缺省 decimal=1/1.1/1.1.1） */
@@ -35,10 +39,13 @@ export interface DirectoryData {
 }
 
 export const MAX_LEVEL = 5
+export const isFrontPage = (node: EditNode): boolean =>
+  node.level === 1 && (node.目录名称 === '封面' || node.目录名称 === '目录')
 const subtreeHeight = (node: EditNode): number => 1 + Math.max(0,...(node.children??[]).map(subtreeHeight))
 export function canDemote(docs:EditDoc[],id:string):boolean {
   const addr=findInDocs(docs,id)
-  return !!addr&&addr.index>0&&addr.list[addr.index-1].level+subtreeHeight(addr.list[addr.index])<=MAX_LEVEL
+  return !!addr&&addr.index>0&&!isFrontPage(addr.list[addr.index])&&!isFrontPage(addr.list[addr.index-1])
+    &&addr.list[addr.index-1].level+subtreeHeight(addr.list[addr.index])<=MAX_LEVEL
 }
 
 export interface NodeAddr {
@@ -123,9 +130,10 @@ export function demote(docs: EditDoc[], id: string): boolean {
 
 export function moveSibling(docs: EditDoc[], id: string, destination: 'up'|'down'|'top'|'bottom'): boolean {
   const a = findInDocs(docs, id)
-  if (!a) return false
-  const index = destination === 'top' ? 0 : destination === 'bottom' ? a.list.length-1 : a.index + (destination === 'up' ? -1 : 1)
-  if (index < 0 || index >= a.list.length || index === a.index) return false
+  if (!a || isFrontPage(a.list[a.index])) return false
+  const first = a.list.findIndex(node => !isFrontPage(node))
+  const index = destination === 'top' ? first : destination === 'bottom' ? a.list.length-1 : a.index + (destination === 'up' ? -1 : 1)
+  if (index < first || index >= a.list.length || index === a.index) return false
   const [node] = a.list.splice(a.index, 1)
   a.list.splice(index, 0, node)
   return true
@@ -133,11 +141,11 @@ export function moveSibling(docs: EditDoc[], id: string, destination: 'up'|'down
 
 export function canMoveTo(docs: EditDoc[], id: string, parentId: string|null): boolean {
   const source = findInDocs(docs, id), owner = findParent(docs, id)
-  if (!source || !owner) return false
+  if (!source || !owner || isFrontPage(source.list[source.index])) return false
   if (parentId === null) return true
   const target = findInDocs(docs, parentId), targetOwner = findParent(docs, parentId)
   const node = source.list[source.index]
-  return !!target && owner.docIndex === targetOwner?.docIndex && !findInList([node], parentId)
+  return !!target && !isFrontPage(target.list[target.index]) && owner.docIndex === targetOwner?.docIndex && !findInList([node], parentId)
     && target.list[target.index].level + subtreeHeight(node) <= MAX_LEVEL
 }
 

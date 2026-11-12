@@ -15,12 +15,10 @@ from datetime import date
 from pathlib import Path
 from typing import NamedTuple
 
-from . import artifact_store, config, db
+from . import artifact_store, config
 from .tools import body_contract, docx_ops
 
-# 注意：assemble_tender 在 tools/__init__ 里被同名 @tool 对象遮蔽，私有函数须走模块路径
-from .tools.search_knowledge import _mt_image_count, _mt_ranges_str
-from .services import build_state
+from .services import build_state, writing_plan
 from .services.errors import BusinessError
 
 logger = logging.getLogger(__name__)
@@ -44,7 +42,7 @@ _skill_cache: str | None = None
 def _skill_text() -> str | None:
     """写手方法论全文（section-writing.md）；不可用时返回 None（调用方跳过该段）。
 
-    读失败只损失这一段内联，绝不影响其余拼装（与 _material_lines 等降级同款）。
+    读失败只损失这一段内联，不影响其余上下文拼装。
     """
     global _skill_cache
     if _skill_cache is not None:
@@ -142,45 +140,6 @@ def _sibling_lines(
     return out
 
 
-def _material_lines(mat: str) -> list[str] | None:
-    """素材列 blk id → 逐块名片（标题/字数/含图/区间/来源文件/备注）。
-
-    指引期检索的内容层复用：此前派发只传 id 字符串，写手不知块内是什么、
-    被迫每节再 search_references 一遍（2026-09-10 收口——名片够列使用计划，
-    全文走 docx_material_inject 注入后经读视图可见）。区间随名片下发——
-    块是拷贝授权范围非注入原子，写手据此 read_file 精读后挑本节要用的
-    行号区间（docx_material_inject 传 lines）。素材列无任何 blk id
-    （【缺】/—）返回 None，调用方维持旧行；查不到的 id 以失效提示降级
-    （写手自行检索）。来源文件名随行，供按需核对可能的旧项目名称。
-    """
-    ids = [t for t in re.split(r"[、,，;；\s]+", mat) if t.startswith("blk_")]
-    if not ids:
-        return None
-    files = {f["id"]: f for f in db.mt_list_files()}
-    blocks_by_id = {b["id"]: b for b in db.mt_list_blocks()}
-    out: list[str] = []
-    for bid in ids:
-        b = blocks_by_id.get(bid)
-        if not b:
-            out.append(f"- {bid}（已失效——请自行检索确认）")
-            continue
-        f = files.get(b.get("file_id"))
-        src = f["file_name"] if f else "（来源文件已删除）"
-        img = _mt_image_count(src, b.get("ranges")) if f else 0
-        img_bit = f"，含图 {img} 处" if img else ""
-        rng = _mt_ranges_str(b.get("ranges")) if f else ""
-        rng_bit = f"｜区间：{rng}" if rng else ""
-        line = (
-            f"- 《{b['title']}》（约 {b.get('chars') or 0:,} 字{img_bit}）"
-            f"{rng_bit}｜来源文件：{src}｜id：{bid}"
-        )
-        if b.get("note"):
-            line += f"｜备注：{b['note']}"
-        out.append(line)
-    return out
-
-
-_GAP_COL_KEYS = ("缺口", "备注")  # 指引缺口列表头名变体（契约名「缺口/备注」）
 def _source_location_line(content: dict, volume: str, title: str) -> str | None:
     """Return only the exact evidence attached to this directory node."""
     matches = [node for doc in content.get('response_documents', [])
@@ -191,29 +150,6 @@ def _source_location_line(content: dict, volume: str, title: str) -> str | None:
         raise BusinessError(409, '目录节点不存在或不唯一，请重新读取当前目录')
     raw = str(matches[0].get('依据') or '').strip()
     return f'原件定位：{raw}；先回查该原文范围，按真实模板定位注入。' if raw else None
-
-
-def _gap_lines(cells: list[str], cols: dict[str, int]) -> str | None:
-    """指引缺口列 → 「公司材料与缺口」段原文（整段透传，程序不解析格式）。
-
-    缺口列由指引期知识库检索写入（【知识库】命中事实 + 【缺：…】未命中点名，
-    见 guide-format.md）；这里只做机械透传。四类招标编号剥除（零编号派发契约：
-    模型可能把依据列编号抄进缺口列，编号镜像进正文即泄漏）；CLAR 类澄清编号
-    不剥——不是招标条款引用，写手需原样带回待办。
-    """
-    key = next((k for k in cols if any(x in k for x in _GAP_COL_KEYS)), None)
-    if key is None:
-        return None
-    idx = cols[key]
-    if idx >= len(cells):
-        return None
-    raw = cells[idx].strip()
-    if not raw or raw in ("—", "无"):  # 「无」=中文指引常见占位，非内容
-        return None
-    text = raw
-    text = re.sub(r"\s+", " ", text).strip()
-    text = re.sub(r"[（(]\s*[、，;；]?\s*[）)]", "", text)  # 删编号后残留的空括号
-    return text or None
 
 
 class SectionTarget(NamedTuple):
@@ -285,18 +221,24 @@ def dispatch_targets(desc: str, task_id: str) -> list[SectionTarget]:
     return targets
 
 
-def body_dispatch(desc: str, task_id: str) -> dict:
-    targets = dispatch_targets(desc, task_id)
+def body_dispatch(desc: str, task_id: str, section_path=None) -> dict:
+    if section_path:
+        _, content, _ = body_contract.load_directory(task_id)
+        targets = [_section_target(item, content) for item in body_contract.body_nodes_for_task(task_id, content)] if content else []
+        targets = [target for target in targets if target.rel == section_path]
+        desc = '编制 ' + section_path
+    else:
+        targets = dispatch_targets(desc, task_id)
     if not targets:
         raise BusinessError(422, '正文任务首行须明确列出本次目录中的节名；存在未知或多义章节，尚未启动写手')
-    enriched = build_enriched_description(desc, task_id)
+    enriched = build_enriched_description(desc, task_id, targets=targets)
     if enriched is None:
         raise BusinessError(422, '正文派发上下文未生成，尚未启动写手；请核对本次指引及节名')
     return {'description': enriched, 'section_paths': [t.rel for t in targets]}
 
 
 def _section_context_lines(task_id: str, target: SectionTarget, revision: bool) -> tuple[str, list[str]]:
-    """单节逐节块 → (输出路径行, 其余行：模式/图示/要求/原件定位/素材/缺口)。
+    """单节上下文 → 输出路径、文件状态、交付形态与真实原件定位。
 
     单节与多节拼装共用（2026-09-15 模型自主拆分批）——逐节事实推导只存在这一份。
     """
@@ -317,62 +259,16 @@ def _section_context_lines(task_id: str, target: SectionTarget, revision: bool) 
     display_title = matching[0]['目录名称']
     if display_title != title:
         lines.append(f'本节显示标题：{display_title}。建节时 title 使用此显示标题；章节标识仅用于定位和文件路径，不写入正文。')
-    req_lines: list[str] = []
-    has_tpl = False
-    mode = ""
-    mat = ""
-    fig = ""
-    gap = None
-    loc = None
-    try:
-        loc = _source_location_line(content, vol, title)
-    except BusinessError:
-        raise
-
-    if mode and mode != "—":
-        lines.append(f"既有写作模式（仅供核对，不构成本轮生成要求）：{mode}" if revision else f"写作模式：{mode}")
-    elif delivery:
-        lines.append(f"交付形态：{delivery}（指引无对应行，按目录节点形态处理）")
-    # 图示项过滤与 validate_body 对账侧同款口径（[、;；,，] 切分、丢空与
-    # 「—」项）：混合记法「表:对比、—」不把「—」当计划项透传
-    fig_items = [x.strip() for x in re.split(r"[、;；,，]", fig) if x.strip() and x.strip() != "—"] if fig else []
-    if fig_items:
-        lines.append('既有图示规划（仅供核对与汇报，不构成本轮新增图表授权）：' if revision else
-                     '本节图示清单（指引计划，逐项产出，收尾对账——类型:主题；'
-                     '表=建节 markdown 表格、分层/辐射/甘特/流程=docx_diagram_insert'
-                     '（流程 kind=flow）、原型=docx_html_figure（内联样式 HTML））：')
-        lines.append("、".join(fig_items))
-    if req_lines:
-        lines.append("要求清单（正文呼应要求本身或招标文件真实章节条款号）：")
-        lines.extend(req_lines)
-        if has_tpl and not revision:
-            lines.append(
-                "本节含格式件：从 sources/ 招标原件拷贝（docx_source_inject；"
-                "pdf 原件无可拷元素，按解析文本自行成形）。"
-            )
-    if loc:
-        lines.append(loc)
-    if mat and mat != "—":
-        try:
-            mat_lines = _material_lines(mat)
-        except Exception:
-            logger.debug("派发拼装：素材块名片解析失败，降级 id 原文", exc_info=True)
-            mat_lines = None
-        if mat_lines:
-            lines.append('既有素材来源（仅供核对，本轮不注入）：' if revision else
-                         '可用素材块（拷贝授权范围：据此列使用计划，按需整块或挑块内区间注入，无需再检索）：')
-            lines.extend(mat_lines)
-        else:
-            lines.append(f"可用素材块：{mat}")
-    if gap:
-        lines.append('公司材料与既有缺口（仅供核对及汇报；未被原始要求点名时不补写、不新增批注）：' if revision else
-                     '公司材料与缺口（指引缺口列原文；【知识库】=知识库命中的公司事实，'
-                     '证书数字照抄不得改写；【缺】=库里没有，加批注待办，禁止编造）：')
-        lines.append(gap)
+    if delivery:
+        lines.append(f"交付形态：{delivery}")
+    location = _source_location_line(content, vol, title)
+    if location:
+        lines.append(location)
+    lines.extend(writing_plan.context(task_id, rel))
     return f"DOCX工具path：{rel}；validate_body.section：{rel}；文件工具路径：work/{rel}", lines
 
 
-def build_enriched_description(desc: str, task_id: str) -> str | None:
+def build_enriched_description(desc: str, task_id: str, *, targets=None) -> str | None:
     """瘦派发描述 → 补全派发说明；不适合拼装返回 None（调用方拒绝派发）。
 
     模型原话永远第一行（UI 子代理卡标题取首行）；其后是程序拼的上下文块。
@@ -383,17 +279,19 @@ def build_enriched_description(desc: str, task_id: str) -> str | None:
         if not isinstance(desc, str) or not desc.strip() or _ENRICH_MARK in desc:
             return None
         guide_path = artifact_store.work_dir(task_id) / body_contract.GUIDE_RELPATH
-        issues = build_state.guide_reference_issues(task_id, guide_path.read_text()) if guide_path.is_file() else []
+        if not guide_path.is_file():
+            raise BusinessError(422, '尚无逐章选材指引，请先完成写作规划')
+        issues = build_state.guide_reference_issues(task_id, guide_path.read_text())
         if issues:
             raise BusinessError(422, '；'.join(issues))
-        targets = dispatch_targets(desc, task_id)
+        targets = dispatch_targets(desc, task_id) if targets is None else targets
         if not targets:
             return None
         execution = config.data_dir() / 'actions' / task_id / 'latest.json'
         action = json.loads(execution.read_text()) if execution.is_file() else {}
         revision = action.get('kind') == 'revise'
         read_only = action.get('read_only') is True
-        start = '仅按原始要求读取指定现稿位置并逐节validate_body，完成后返回摘要' if read_only else '先docx_section_read读取现稿，按指定范围定向修订' if revision else '直接从建节开工'
+        start = '仅按原始要求读取指定现稿位置并逐节validate_body，完成后返回摘要' if read_only else '先docx_section_read读取现稿，按指定范围定向修订' if revision else '先核对本节用途与选材，按完整原件/整章注入，缺口加Word批注，不自行另写'
         chain = '按原始要求指定位置读取现稿→' if read_only else '读取现稿→按原始要求定向处理→' if revision else '建节→注入→改写→'
         if len(targets) == 1:
             # 单节：提供一份共享上下文与本节的两类输出路径
@@ -401,10 +299,9 @@ def build_enriched_description(desc: str, task_id: str) -> str | None:
             out = [
                 desc.strip(),
                 f"{_ENRICH_MARK}：本节派发上下文（程序自动生成，直接使用；"
-                "写作指引与承诺原文在下方，也无需 check_pipeline_state）。"
-                "开工纪律：项目相对路径、输出路径、要求原文与出处、承诺值、素材名片"
-                "**全部已在下方**——开局禁止 ls/glob 探测目录，禁止检索或使用 "
-                "REQ/MAND/SCORE/TPL 内部编号（要求已按原文解析给出，编号不在你的语境），"
+                "本节选材与承诺原文在下方，无需 check_pipeline_state）。"
+                "材料已按本节展开，摘要不代替原件。发现不适用或失效材料须报告主代理纠正选材，"
+                "不得强行注入或自动生成替代；不用内部依据编号。"
                 + start,
                 "当前工作目录为项目目录，普通文件工具使用 work/ 相对路径",
                 path_line,
@@ -418,10 +315,9 @@ def build_enriched_description(desc: str, task_id: str) -> str | None:
                 desc.strip(),
                 f"{_ENRICH_MARK}：本任务派发上下文（程序自动生成，直接使用；本任务"
                 f"共 {len(targets)} 节，**逐节完成**——每节独立走 {chain}"
-                "validate_body 自查，全部节完成才收尾；写作指引与承诺原文在下方，也无需 check_pipeline_state）。开工纪律：项目相对路径、各节"
-                "输出路径、要求原文与出处、承诺值、素材名片**全部已在下方**——开局"
-                "禁止 ls/glob 探测目录，禁止检索或使用 REQ/MAND/SCORE/TPL 内部编号"
-                "（要求已按原文解析给出，编号不在你的语境），直接从第一节开工",
+                "validate_body 自查，全部节完成才收尾；各节选材分别在下方，无需 check_pipeline_state）。"
+                "先核对每节用途、原件和完整范围；发现不适用或失效材料报告主代理，"
+                "不得强行注入或自行生成替代；不要把一节选材用到另一节。",
                 "当前工作目录为项目目录，普通文件工具使用 work/ 相对路径",
                 f"今天日期：{date.today().isoformat()}",
             ]
@@ -430,10 +326,8 @@ def build_enriched_description(desc: str, task_id: str) -> str | None:
                 out.append(f"【第 {i} 节：{t.title}】")
                 out.append(path_line)
                 out.extend(ctx_lines)
-        guide = _preparation_markdown(task_id, body_contract.GUIDE_RELPATH)
         promises = _preparation_markdown(task_id, body_contract.PROMISE_RELPATH)
-        out.extend(['当前完整写作指引 Markdown（结合本节理解，不假设固定表头）：', guide or '未提供',
-                    '当前完整关键事实与承诺 Markdown（按原文使用，未确认的值不得编造）：', promises or '未提供'])
+        out.extend(['当前关键事实与承诺 Markdown（只使用本节所需已确认值，未确认不得编造；报价一律不处理）：', promises or '未提供'])
         sibs = _sibling_lines(
             task_id, targets[0].content, [t.vol for t in targets], {t.title for t in targets}
         )

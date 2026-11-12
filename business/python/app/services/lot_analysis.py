@@ -29,12 +29,6 @@ def scope(tid):
     return lot, [item['name'] for item in selected['lots']]
 
 
-def markers(name):
-    """Only use literal identifiers present in the actual identified name."""
-    prefix = re.split(r'[：:]', name, maxsplit=1)[0].strip()
-    return list(dict.fromkeys([name, prefix]))
-
-
 def sources(tid):
     selected = page_flow.source_selection(tid)
     names = [selected['main'], *(s['file'] for s in selected['supplements'])]
@@ -50,53 +44,12 @@ def sources(tid):
         if json.loads(meta.read_text())['sha256'] != source_hash:
             raise BusinessError(409, '原件与解析稿版本不一致：' + name)
         result[name] = {'source_hash': source_hash, 'parse_hash': page_flow.file_hash(parsed),
-                        'lines': split_source_lines(parsed.read_text(encoding='utf-8'))}
+                        'lines': split_source_lines(parsed.read_bytes().decode('utf-8'))}
     return result
 
 
 def source_basis(data):
     return {name: {k: row[k] for k in ('source_hash', 'parse_hash')} for name, row in data.items()}
-
-
-def normalized(text):
-    return re.sub(r'\s+', '', markdown_text(text))
-
-
-def projected(tid, ref, data, current, foreign):
-    """Keep the entire compound clause except explicitly located foreign branches."""
-    full, citation = select(tid, {**ref, 'quote': ''}, data)
-    exclusions = ref.get('exclude', [])
-    if ref.get('quote') and any(normalized(m) in normalized(full) for m in foreign):
-        raise BusinessError(422, citation + ' 是复合多包行，不能仅抽取关键词而遗漏共用计分、日期、上限或证明义务。quote留空，使用exclude逐字排除他包分支，程序保留其余全文')
-    if exclusions and ref.get('quote'):
-        raise BusinessError(422, 'exclude与quote互斥；复合条款应保留整行，仅排除他包分支')
-    spans = []
-    for text in exclusions:
-        if not text or full.count(text) != 1 or '\n' in text or not any(text.startswith(m) for m in foreign) or any(normalized(m) in normalized(text) for m in markers(current)):
-            raise BusinessError(422, citation + ' 排除片段必须逐字唯一、从实际他包标识开始，且不含本包；只选他包分支，不改写也不删除共用限制')
-        if any(normalized(text).rstrip('：:')==normalized(m).rstrip('：:') for m in foreign):
-            raise BusinessError(422,citation+' 不能只删除他包名称并留下其金额或条件；请逐字选择完整他包分支，同时保留分支外的共同限制')
-        depth = 0
-        for ch in text:
-            if ch in '（([': depth += 1
-            if ch in '）)]': depth -= 1
-            if depth < 0:
-                raise BusinessError(422, citation + ' 排除片段越过了分支外层括号，请保留闭括号及后续共用限制')
-        if depth:
-            raise BusinessError(422, citation + ' 排除片段括号不完整，请仅选完整他包分支')
-        start = full.index(text)
-        if any(start < end and start + len(text) > lo for lo, end in spans):
-            raise BusinessError(422, '排除片段不能重叠')
-        spans.append((start, start + len(text)))
-    raw, _ = select(tid, ref, data)
-    offset = full.index(raw)
-    for start, end in sorted(spans, reverse=True):
-        raw = raw[:start] + raw[end:]
-    if not re.search(r'\w', raw):
-        raise BusinessError(422, '排除后没有本包或共用事实，不能成文')
-    binding = {k: ref[k] for k in ('source', 'start_line', 'end_line', 'scope')}
-    binding.update(start_offset=offset, end_offset=offset + (len(full) if spans else len(raw)), excluded_ranges=sorted(spans))
-    return raw, citation, binding
 
 
 def select(tid, ref, data=None):
@@ -125,7 +78,7 @@ def context(tid):
     return {'package': lot['label'], 'package_names_from_source': names,
             'sources': [{'source': i, 'name': n, 'lines': len(v['lines'])} for i, (n, v) in enumerate(data.items(),1)],
             'documents': list(DOCUMENTS),
-            'instructions': '先select_evidence选择共用及本包完整逐字条款，再write_lot_analysis提交动态业务表格和表后说明。不是原文摘录表，遵守各节全部规范。复合行quote选整行，exclude逐字只排除他包分支，保留全部共同限制；每个业务行在依据列填select_evidence已发放的完整id，由程序换为完整真实文件名及行号。'}
+            'instructions': '根据本包和共同条款生成业务表，在依据列填写来源编号和实际行号，例如d1L12或d1L12-L15；程序自动绑定解析文本。复合行引用整行，并按上下文区分不同包。'}
 
 
 

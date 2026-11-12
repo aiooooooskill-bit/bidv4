@@ -17,6 +17,10 @@ VOLUME_PREFIX = '整本-'
 MODES = ('素材修订', '格式跟随', '推理撰写')
 NON_PROSE_DELIVERY = ('模板或附件填充', '目录容器')
 PLACEHOLDER_MARKS = ('【待补', '【待澄清', '【待补充')
+
+def is_pricing(text: str) -> bool:
+    return any(word in text for word in ('报价', '价格', '单价', '总价', '税率', '税额', '发票', '纳税人', '折扣率'))
+
 _ILLEGAL = re.compile('[\\\\/:*?\\"<>|\\r\\n\\t]')
 
 def sanitize_name(title: str, limit: int=60) -> str:
@@ -117,6 +121,8 @@ def body_nodes(content: dict, root, owned_paths=()) -> list[tuple[str, str, str]
         vol = document_name(doc)
         prefix = volume_key(vol) + '/' if multi_volume(content) else ''
         for node in _iter_nodes(doc.get('directory') or []):
+            if node.get('目录名称') in ('封面', '目录') and node.get('交付形态') == '目录容器':
+                continue
             title = section_identity(node)
             path = 'body/' + prefix + sanitize_name(title) + '.docx'
             mode = body_delivery(node, content)

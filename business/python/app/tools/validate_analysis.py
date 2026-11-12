@@ -65,7 +65,7 @@ _FILENAME_END = re.compile(r'\.[A-Za-z][A-Za-z0-9]{1,7}(?=\s|[（(，,；;、/]|
 def _citation_events(seg: str, known: list[str]):
     spans = _known_file_spans(seg, known)
     events = [(start, 'file', name) for start, _, name in spans]
-    for pattern, kind in ((re.compile('同文件'), 'same'), (_FILENAME_END, 'unknown'), (_L_RANGE, 'line')):
+    for pattern, kind in ((re.compile(r'(?<!\w)同文件'), 'same'), (_FILENAME_END, 'unknown'), (_L_RANGE, 'line')):
         for match in pattern.finditer(seg):
             if not any(start <= match.start() < end for start, end, _ in spans):
                 events.append((match.start(), kind, int(match.group(1) or match.group(3)) if kind == 'line' else None))
@@ -121,6 +121,7 @@ def _expand_citation_cell(cell: str, known: list[str], table_anchor: dict) -> st
 def citation_ranges(cell: str, known: list[str], table_anchor: dict):
     """Use the same segment inheritance and filename exclusions as validation."""
     ranges = []
+    cell = re.sub(r'https?://[^\s）)\]】>，。；;]+', '', cell)
     for part in _split_top(cell.strip(), '；;', known):
         anchor = None
         for raw in _split_top(part, '/', known):
@@ -142,6 +143,16 @@ def citation_ranges(cell: str, known: list[str], table_anchor: dict):
                     raise ValueError('依据来源或行号区间无效')
                 ranges.append((source, lo, hi))
     return ranges
+
+
+def inline_citation_text(text: str, known: list[str]) -> str:
+    """Keep source locators and omit preceding business-table row numbers."""
+    spans = _known_file_spans(text, known)
+    if not spans:
+        return text
+    first = spans[0][0]
+    prefix = _L_RANGE.sub(lambda match: ' ' * len(match[0]) if match[3] else match[0], text[:first])
+    return prefix + text[first:]
 
 
 def validate_analysis() -> str:

@@ -7,14 +7,24 @@ from ..source_lines import split_source_lines
 from .errors import BusinessError
 
 
-def model_markdown(content,mode='analysis'):
+def model_markdown(content,mode='analysis',documents=None):
     """Accept ordinary model-authored tables, replacing only their ID columns.
 
     IDs are an input protocol, never persisted Markdown. Business values and
     existing notes still pass through the shared presentation contract.
     """
     if not isinstance(content,str) or not content.strip():raise BusinessError(422,'content_md须为完整Markdown文本')
-    from .source_evidence import REFERENCE_ID
+    from .source_evidence import LINE_REFERENCE_TOKEN
+    docs=documents or []
+    names=sorted({doc['name'] for doc in docs},key=len,reverse=True)
+    filename_pattern='|'.join(re.escape(name).replace('_',r'\\?_') for name in names)
+    pattern=re.compile((r'(?P<filename>'+filename_pattern+r')\s*[（(]\s*[lL](?P<start>[1-9]\d*)(?:\s*(?:[-–—~～]|至|到)\s*[lL]?(?P<end>[1-9]\d*))?\s*[）)]|') if names else '' )
+    reference_pattern=re.compile((pattern.pattern if names else '')+LINE_REFERENCE_TOKEN)
+    def normalize_reference(match, role=None):
+        if not names or not match.groupdict().get('filename'):return match.group()
+        candidates=[i for i,doc in enumerate(docs,1) if doc['name']==markdown_text(match['filename']) and (role is None or doc['kind']==role)]
+        if len(candidates)!=1:raise BusinessError(422,'依据文件名无法唯一对应当前来源及角色：'+match['filename'])
+        return f'd{candidates[0]}L{match["start"]}'+(f'-L{match["end"]}' if match['end'] else '')
     lines=content.splitlines(keepends=True);tokens=parse_markdown(content)
     if any(token.type in ('html_block','inline') and re.fullmatch(r'(?:\s*</(?:content_md|function|tool_call)>)+\s*',token.content,re.I) for token in tokens):
         raise BusinessError(422,'content_md含独立的工具协议结束标签，不属于业务MD；只移除这些标签，完整保留业务表格、文字说明及依据，不重写已正确内容')
@@ -22,21 +32,45 @@ def model_markdown(content,mode='analysis'):
     for i,token in enumerate(tokens):
         if token.type!='heading_open' or not token.map:continue
         text=markdown_text(tokens[i+1].content)
-        if token.tag=='h1':
-            if title is not None:raise BusinessError(422,'content_md只保留一个一级标题')
+        if token.tag=='h1' and title is None:
             title=text;consumed.update(range(*token.map))
         else:headings.append((token.map,text))
     if not title:raise BusinessError(422,'content_md须以一个一级标题说明本节主题')
     table_tokens=[t for t in tokens if t.type=='table_open']
     refs=['招标依据','投标依据'] if mode=='review' else ['依据']
+    def evidence_column(header):
+        # Match combinations of generic citation terms, not project-specific wording.
+        value=re.sub(r'\s+|[（(][^（）()]*[）)]','',header)
+        if not re.fullmatch(r'(?:(?:招标|投标|文件|原文|来源|依据|出处|行号))+',value):return None
+        if not re.search(r'依据|出处',value):return None
+        if mode=='analysis':return '依据' if not re.search(r'招标|投标',value) else None
+        if ('招标' in value)==('投标' in value):return None
+        return '招标依据' if '招标' in value else '投标依据'
     for (start,headers,rows),token in zip(iter_tables(content),table_tokens):
         heading=''
         for span,text in reversed(headings):
             if span[1]<=token.map[0] and not ''.join(lines[span[1]:token.map[0]]).strip():
                 heading=text;consumed.update(range(*span));break
-        if headers[-len(refs):]!=refs or len(headers)<=len(refs):
-            errors.append('第'+str(start)+'行表「'+(heading or '、'.join(headers))+'」业务表最后的列必须是'+('、'.join(refs))+'；实际表头为'+ '、'.join(headers)+'。请给该表每行补全对应依据列，仅填成功返回的完整id；不删业务条款。页面来源角色及未明确事项无原文事实时放全部表格后的说明，不填页面输入指定或猜造id。')
+        # A single data row followed by a reference-only row is unambiguous.
+        if mode=='analysis' and not any(evidence_column(header)=='依据' for header in headers) and len(rows)==2:
+            first_line,first_cells=rows[0];ref_line,_=rows[1]
+            from markdown_it.rules_block.table import escapedSplit
+            def physical_cells(line):
+                parts=escapedSplit(lines[line-1].rstrip('\r\n'))
+                if parts and not parts[0].strip():parts=parts[1:]
+                if parts and not parts[-1].strip():parts=parts[:-1]
+                return parts
+            first_raw=physical_cells(first_line);ref_raw=physical_cells(ref_line)
+            if len(first_raw)==len(headers) and len(ref_raw)==1:
+                citation=ref_raw[0].strip();matches=list(reference_pattern.finditer(citation))
+                if matches and not reference_pattern.sub('',citation).strip(' \t；;,，、/（）()［］[]【】`*'):
+                    tables.append(dict(heading=heading,columns=headers,rows=[dict(cells=[cell.strip().replace('|','\\|') for cell in first_raw],evidence_ids=[normalize_reference(match,'tender') for match in matches])]))
+                    consumed.update(range(*token.map));continue
+        indexes={name:[i for i,header in enumerate(headers) if evidence_column(header)==name] for name in refs}
+        if len(headers)<=len(refs) or any(len(indexes[name])!=1 for name in refs):
+            errors.append('第'+str(start)+'行表「'+(heading or '、'.join(headers))+'」须各有一列'+('、'.join(refs))+'，用于明确来源及行号；实际表头为'+ '、'.join(headers)+'。')
             continue
+        columns={name:indexes[name][0] for name in refs}
         result=[]
         for line,cells in rows:
             from markdown_it.rules_block.table import escapedSplit
@@ -44,22 +78,32 @@ def model_markdown(content,mode='analysis'):
             if not raw_cells[0].strip():raw_cells=raw_cells[1:]
             if raw_cells and not raw_cells[-1].strip():raw_cells=raw_cells[:-1]
             if len(raw_cells)!=len(headers):
-                errors.append(f'第{line}行「{cells[0]}」实际{len(raw_cells)}列，所在表头{len(headers)}列（'+ '、'.join(headers)+f'），依据须在该表最后的引用列；请补齐对应单元格，或把此条款移到列结构匹配的业务表。保留条款内容，不要只重复填id')
+                errors.append(f'第{line}行「{cells[0]}」实际{len(raw_cells)}列，所在表头{len(headers)}列（'+ '、'.join(headers)+f'），请补齐对应单元格或将条款移到列结构匹配的业务表，保留条款内容')
                 continue
-            row={'cells':[cell.strip().replace('|','\\|') for cell in raw_cells[:-len(refs)]]}
-            for index,name in enumerate(refs):
-                raw=cells[len(cells)-len(refs)+index].strip()
-                ids=[x for x in re.split(r'[；;,，\s]+',raw) if x]
-                if not ids and name!='投标依据':
-                    errors.append(f'第{line}行「{row["cells"][0]}」{name}为空；先选择支持此条完整业务要求的原文，再填成功返回的id；无原文事实放表后范围说明')
-                if any(not re.fullmatch(REFERENCE_ID,x) for x in ids):
-                    errors.append(f'第{line}行「{row["cells"][0]}」{name}须逐字填成功返回的完整id，不填文件名、裸行号或自编编号；只修正该单元格。有实际事实先选择直接支持它的条款；未明确事项、页面文件角色及未检出结论移至全部表格后的范围说明，不硬配无关条款')
-                row[{'依据':'evidence_ids','招标依据':'tender_evidence_ids','投标依据':'bid_evidence_ids'}[name]]=ids
+            business_cells=[cell.strip().replace('|','\\|') for i,cell in enumerate(raw_cells) if i not in columns.values()]
+            inline_ids=[]
+            if mode=='analysis':
+                for i,cell in enumerate(business_cells):
+                    inline_ids.extend(normalize_reference(match,'tender') for match in reference_pattern.finditer(cell))
+                    cell=re.sub(r'[（(]\s*(?:'+reference_pattern.pattern+r')\s*[）)]', '', cell)
+                    business_cells[i]=reference_pattern.sub('',cell).strip()
+            row={'cells':business_cells}
+            for name in refs:
+                raw=cells[columns[name]].strip()
+                role={'依据':'tender','招标依据':'tender','投标依据':'bid'}[name]
+                ids=[normalize_reference(match,role) for match in reference_pattern.finditer(raw)]
+                remainder=reference_pattern.sub('',raw)
+                if not ids and not raw and not (inline_ids and name=='依据') and name!='投标依据':
+                    errors.append(f'第{line}行「{row["cells"][0]}」{name}为空：如有原文依据，填写对应文件编号及实际行号（多文件分别填写）；如该内容来自页面选择、用户提供或仅为阅读范围，请保留内容并移到所有表格后的说明，不要编造行号')
+                if remainder.strip(' \t\r\n；;,，、/（）()［］[]【】`*'):
+                    errors.append(f'第{line}行「{row["cells"][0]}」{name}包含非行号内容：依据列只填实际来源编号和行号，如 d1L12 或 d1L12-L15，多文件分别填写并以分号分隔；如果该行仅说明页面选择、用户提供的信息或阅读范围，请保留内容并移到所有表格后的说明，不要编造原文行号；已有有效依据请保留')
+                row[{'依据':'evidence_ids','招标依据':'tender_evidence_ids','投标依据':'bid_evidence_ids'}[name]]=list(dict.fromkeys(ids+(inline_ids if name=='依据' else [])))
             result.append(row)
-        tables.append(dict(heading=heading,columns=headers[:-len(refs)],rows=result));consumed.update(range(*token.map))
+        tables.append(dict(heading=heading,columns=[header for i,header in enumerate(headers) if i not in columns.values()],rows=result));consumed.update(range(*token.map))
     if errors:raise BusinessError(422,'本次依据单元格问题如下，请一次修正这些位置并保留全部业务表：\n'+'\n'.join(errors))
     if not tables:raise BusinessError(422,'content_md须包含业务表；无实际条目保留表头和空表，不用无要求补成事实行')
     notes=''.join(line for i,line in enumerate(lines) if i not in consumed).strip()
+    notes=reference_pattern.sub(lambda match:normalize_reference(match),notes)
     return dict(title=title,tables=tables,notes=notes)
 
 
@@ -71,6 +115,38 @@ def render(report, *, task_id, action_id, mode):
     report=schema.model_validate(report).model_dump()
     docs=source_evidence.documents(task_id,mode)
     reference_fields=['tender_evidence_ids','bid_evidence_ids'] if mode=='review' else ['evidence_ids']
+    line_refs = {}
+    def bind_line(reference):
+        if reference not in line_refs:
+            line_refs[reference] = source_evidence.bind_line_reference(task_id,mode,reference,action_id)
+        return line_refs[reference]
+    line_errors=[]
+    for table in report['tables']:
+        for row_number,row in enumerate(table['rows'],1):
+            for field in reference_fields:
+                bound=[]; failures=[]
+                for reference in row[field]:
+                    try:bound.append(bind_line(reference))
+                    except BusinessError as error:failures.append((reference,error))
+                # Drop a structural-only reference only if a valid reference in
+                # this same cell already includes it, in the same source.
+                for reference,error in failures:
+                    m=re.fullmatch(r'[dD]([1-9]\d*)[lL]([1-9]\d*)(?:\s*(?:[-–—~～]|至|到)\s*(?:[dD]([1-9]\d*))?[lL]?([1-9]\d*))?',reference)
+                    covered=False
+                    if m and isinstance(error,source_evidence.StructuralEvidenceError) and (not m[3] or m[3]==m[1]):
+                        for key in bound:
+                            value=source_evidence.resolve(task_id,key,mode)[0]
+                            if value['document_ordinal']==int(m[1]) and value['start']<=int(m[2]) and value['end']>=int(m[4] or m[2]):
+                                covered=True;break
+                    if not covered:line_errors.append(f'{table["heading"]}第{row_number}行「{row["cells"][0]}」：{error.detail}')
+                row[field]=bound
+    def bind_note(match):
+        try:return bind_line(match[0])
+        except BusinessError as error:
+            line_errors.append('说明：'+error.detail)
+            return match[0]
+    report['notes'] = re.sub(source_evidence.LINE_REFERENCE_TOKEN, bind_note, report['notes'])
+    if line_errors:raise BusinessError(422,'以下依据的来源或行号需要核对，请保留已有内容并一次修正：\n'+'\n'.join(line_errors))
     reference_keys={key for table in report['tables'] for row in table['rows'] for field in reference_fields for key in row[field]}
     resolved={};reference_errors=[]
     for table in report['tables']:
@@ -81,7 +157,7 @@ def render(report, *, task_id, action_id, mode):
                         if key not in resolved:resolved[key]=source_evidence.resolve(task_id,key,mode)[0]
                         if resolved[key]['kind']!=role:raise BusinessError(422,'招标与投标的依据角色不符')
                     except BusinessError as error:reference_errors.append(f'{table["heading"]}第{row_number}行「{row["cells"][0]}」：{error.detail}')
-    if reference_errors:raise BusinessError(422,'本次依据问题如下，请一次补齐失败项，保留全部业务内容及已成功选择的id：\n'+'\n'.join(reference_errors))
+    if reference_errors:raise BusinessError(422,'本次依据问题如下，请一次补齐失败项，保留全部业务内容并核对来源及行号：\n'+'\n'.join(reference_errors))
     def checked(value,where="文字"):
         if re.search(source_evidence.REFERENCE_TOKEN,value) or any(key in value for key in reference_keys):raise BusinessError(422,f'{where}含内部依据id；id只放依据列，保留业务内容并移除重复id')
         if re.search(r'(?<![A-Za-z0-9_])ref-\d+(?![A-Za-z0-9_])|(?<!\w)L\d+(?![\w.])|(?:原文|依据|出处|来源)\s*L\d+|(?:tender|bid)-\d+|#source:',value):
@@ -137,12 +213,23 @@ def render(report, *, task_id, action_id, mode):
 
 
 def save_analysis(tid,session,document,report):
-    from . import source_evidence, lots, lot_analysis
+    from . import source_evidence, lots, lot_analysis, outline_requirements
     from .. import artifact_store
     record=source_evidence.active(tid,session)
     if record['kind'] not in ('discover','analyse'):raise BusinessError(409,'请先启动解读')
     if document not in lot_analysis.DOCUMENTS or record['kind']=='discover' and document!='structure':raise BusinessError(422,'当前阶段不允许写入此解读文档')
     content,binding=render(report,task_id=tid,action_id=record['action_id'],mode='analysis')
+    try:
+        outline_requirements.check_analysis_table(document, content)
+    except ValueError as error:
+        raise BusinessError(422, str(error)) from error
+    from .. import runctx
+    run=runctx.current_run()
+    read_id=run.read_id if run else None
+    coverage=source_evidence.reading_summary(tid,read_id,record['action_id']) if read_id else ''
+    if coverage:
+        content=content.rstrip()+'\n\n## 阅读范围\n\n'+coverage+'\n'
+        binding['hash']=source_evidence.digest(content)
     lot=lots.info(tid)
     if lot:
         lot_analysis.scope(tid)
@@ -158,7 +245,7 @@ def save_analysis(tid,session,document,report):
 
 
 def prepare(content, sources, *, source_roles=None):
-    from ..tools.validate_analysis import citation_ranges, _L_RANGE
+    from ..tools.validate_analysis import citation_ranges, inline_citation_text, _L_RANGE
     revision = ''
     first, separator, rest = content.partition('\n')
     if first.lstrip().startswith('<!--') and first.rstrip().endswith('-->') and '修订=用户' in first:
@@ -234,17 +321,6 @@ def prepare(content, sources, *, source_roles=None):
         raise BusinessError(422, '解读/审查MD只保留一个文档标题')
     issues = []
     table_references = {}
-    def inline_citation_text(text):
-        spans = _known_file_spans(text, list(sources))
-        if not spans:
-            return text
-        first = spans[0][0]
-        # In business prose “第4行待确认” describes its own table row.
-        # Only filename-bound Chinese line references are source citations;
-        # explicit L references and unknown filenames remain strict errors.
-        prefix = text[:first]
-        prefix = _L_RANGE.sub(lambda m: ' ' * len(m[0]) if m[3] else m[0], prefix)
-        return prefix + text[first:]
     for start, headers, rows in iter_tables(content):
         row_references = {line:[] for line,_ in rows}
         evidence_columns = set()
@@ -261,7 +337,7 @@ def prepare(content, sources, *, source_roles=None):
                 try:
                     if source_roles and re.search(r'(?:原文|招标)\s*L\d',cell) and re.search(r'(?:响应|投标)\s*L\d',cell):
                         raise ValueError('招标与投标混合引用必须分别写完整实际文件名，不能以原文/响应代替文件名')
-                    refs = citation_ranges(cell if citation_column else inline_citation_text(cell), list(sources), anchor if citation_column else {'file':None})
+                    refs = citation_ranges(cell if citation_column else inline_citation_text(cell, list(sources)), list(sources), anchor if citation_column else {'file':None})
                     for name, lo, hi in refs:
                         if name not in sources or hi > sources[name]:
                             raise ValueError(f'行号超出该来源的实际解析范围（{name}共{sources.get(name,0)}行）')
@@ -289,7 +365,7 @@ def prepare(content, sources, *, source_roles=None):
         if not _L_RANGE.search(text) or not (re.search('依据|出处|来源|原文|同文件', text) or any(name in text for name in sources)):
             continue
         try:
-            for name, lo, hi in citation_ranges(inline_citation_text(markdown_text(text)), list(sources), {'file': None}):
+            for name, lo, hi in citation_ranges(inline_citation_text(markdown_text(text), list(sources)), list(sources), {'file': None}):
                 if name not in sources or hi > sources[name]:
                     raise ValueError(f'行号超出实际解析范围（{name}共{sources.get(name,0)}行）')
         except ValueError as error:
@@ -352,7 +428,7 @@ def analysis_sources(tid):
         path = artifact_store.work_dir(tid) / 'parse' / name / (name + '.md')
         if not path.is_file():
             raise BusinessError(409, '请先完成当前来源解析：' + name)
-        result[name] = len(split_source_lines(path.read_text()))
+        result[name] = len(split_source_lines(path.read_bytes().decode('utf-8')))
     return result
 
 

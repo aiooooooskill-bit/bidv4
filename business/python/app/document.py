@@ -8,6 +8,33 @@ from .parse.pdf import render_page_png,insert_page_text
 from .parse.image import IMAGE_EXTS,_TRANSCRIBE_PROMPT
 from .parse.docx_text import TEXT_VIEW
 from .parse.excel import TEXT_VIEW as EXCEL_TEXT_VIEW
+from .source_lines import split_source_lines
+from .markdown import parse_markdown
+
+LINE_LAYOUT = "nonempty-v2"
+TABLE_BOUNDARY = "<!-- 表格分隔 -->"
+
+def compact_source(md):
+    """Remove blank lines while keeping Markdown table boundaries intact."""
+    lines=split_source_lines(md)
+    tables=[token for token in parse_markdown(md) if token.type=="table_open" and token.map]
+    starts={token.map[0] for token in tables}; ends={token.map[1] for token in tables}
+    output=[]; positions={}; after_table=False
+    for index,line in enumerate(lines):
+        if index in ends:after_table=True
+        if not line.strip():continue
+        if output and (after_table or index in starts):output.append(TABLE_BOUNDARY)
+        output.append(line);positions[index+1]=len(output);after_table=False
+    return "\n".join(output)+"\n",positions
+
+
+def remap_elements(elements,positions):
+    result=[]
+    for element,start,end in elements:
+        kept=[positions[line] for line in range(start,end+1) if line in positions]
+        if kept:result.append([element,min(kept),max(kept)])
+    return result
+
 
 def prepare(src,out):
     src=Path(src);out=Path(out);out.mkdir(parents=True,exist_ok=True)
@@ -15,7 +42,7 @@ def prepare(src,out):
     if all(p.is_file() for p in paths):
         meta=json.loads(paths[2].read_text())
         text_view={'.docx':TEXT_VIEW,'.xls':EXCEL_TEXT_VIEW,'.xlsx':EXCEL_TEXT_VIEW}.get(src.suffix.lower())
-        if meta.get('sha256')==digest and (text_view is None or meta.get('text_view')==text_view):
+        if meta.get('sha256')==digest and meta.get('line_layout')==LINE_LAYOUT and (text_view is None or meta.get('text_view')==text_view):
             return {'cached':True,'paths':[str(p) for p in paths],'meta':meta}
     pages=[]
     if src.suffix.lower() in IMAGE_EXTS:
@@ -57,12 +84,14 @@ def finish(plan,outputs):
     for p in outputs:
         md=insert_page_text(md,p['page'],p['text']) if src.suffix.lower()=='.pdf' else p['text']
     if outputs:info={**info,'conversion':'pdf-mixed' if src.suffix.lower()=='.pdf' else 'vision','ocr_pages':expected}
+    md,positions=compact_source(md)
+    if "element_lines" in info:info={**info,"element_lines":remap_elements(info["element_lines"],positions)}
     # Native Word chapters may legitimately be a short cover or declaration.
     # OCR and PDF conversions still require enough content to detect failed extraction.
     if not md.strip() or (not info.get('conversion','').startswith(('docx-', 'excel-')) and len(md.strip())<100):
         raise ValueError('解析内容为空或识别内容不足100字符，无法继续；请检查文件是否完整')
     outline=outline_with_lines(md)
-    meta={'source':src.name,'sha256':plan['sha256'],'bytes':src.stat().st_size,'chars':len(md),'headings':count_nodes(outline),'generated_at':datetime.now(timezone.utc).isoformat(timespec='seconds'),**info}
+    meta={'source':src.name,'sha256':plan['sha256'],'line_layout':LINE_LAYOUT,'bytes':src.stat().st_size,'chars':len(md),'headings':count_nodes(outline),'generated_at':datetime.now(timezone.utc).isoformat(timespec='seconds'),**info}
     paths=[out/(src.name+s) for s in ['.md','.outline.json','.meta.json']]
     for p,text in zip(paths,[md,json.dumps(outline,ensure_ascii=False,indent=2),json.dumps(meta,ensure_ascii=False,indent=2)]):write_atomic(p,text)
     return {'paths':[str(p) for p in paths],'meta':meta}

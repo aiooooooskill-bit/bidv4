@@ -213,7 +213,11 @@ def check_pipeline_state() -> str:
                     lines.append(f'[body] 待写节清单（共 {len(pending)}）：')
                     lines.extend(f'  {title}（{mode}）' for title, mode in pending)
         from ..services.build_state import read as read_build_state, sections as build_sections
-        known_paths = {item['path'] for item in build_sections(task_id)}
+        section_targets = build_sections(task_id)
+        known_paths = {item['path'] for item in section_targets}
+        if section_targets:
+            lines.append('[body] 逐章选材目标（包括尚未开工的节点，路径和依据直接用于写作指引）：')
+            lines.extend(f'  {item["path"]}｜章节：{item["display_title"]}｜招标依据：{item["evidence"]}' for item in section_targets)
         waiting = sorted(set(read_build_state(task_id).get('pending_sections', {})) & known_paths)
         if waiting:
             lines.append('[body] 以下章节写入后尚未逐节校验，合册前请分别调用 validate_body：' + '、'.join(waiting))

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from pathlib import Path
 
@@ -51,6 +52,52 @@ def mt_parse_paths(file_name: str) -> tuple[Path, Path, Path]:
         d / f"{file_name}.outline.json",
         d / "blocks.json",
     )
+
+
+def parse_ranges(value: str) -> list[list[int]]:
+    result = []
+    for part in re.split(r'[、,，]', value):
+        match = re.fullmatch(r'L([1-9]\d*)-L?([1-9]\d*)', part.strip())
+        if not match or int(match[1]) > int(match[2]):
+            raise ValueError('采用范围须为 L起-L止，多个完整章节用顿号分隔')
+        result.append([int(match[1]), int(match[2])])
+    return result
+
+
+def chapter_candidates(block):
+    """返回授权范围内可按完整标题路径选择的一级、二级章节。"""
+    file = db.mt_get_file(block['file_id'])
+    if not file or Path(file['file_name']).suffix.lower() != '.docx':
+        raise ValueError('技术整章注入需要 DOCX 原件；PDF 使用整件全页引用，缺少适用材料则批注，不能自行另写')
+    path = mt_parse_paths(file['file_name'])[0]
+    if not path.is_file():
+        raise ValueError('素材解析稿不存在，请先完成素材解析')
+    text = path.read_text(encoding='utf-8')
+    titles = {}
+    def visit(nodes, parent=()):
+        for node in nodes:
+            title = (*parent, node['标题'])
+            if node['level'] <= 2:
+                titles.setdefault(' / '.join(title), []).append([node['start_line'], node['end_line']])
+            visit(node.get('children') or [], title)
+    visit(outline_with_lines(text))
+    result = {}
+    for title, ranges in titles.items():
+        for i, (lo, hi) in enumerate(ranges, 1):
+            if any(start <= lo and hi <= stop for start, stop in block.get('ranges') or []):
+                name = f'章：{title} #{i}' if len(ranges) > 1 else f'章：{title}'
+                result[name] = [lo, hi]
+    return result
+
+
+def chapter_ranges(block, value='整章'):
+    candidates = chapter_candidates(block)
+    if value == '整章' and len(candidates) == 1:
+        return list(candidates.values())
+    if value in candidates:
+        return [candidates[value]]
+    allowed = '；'.join(f'{title}（L{lo}-L{hi}）' for title, (lo, hi) in candidates.items())
+    raise ValueError('完整章无法唯一定位或不在块授权范围内；可采用：' + (allowed or '无'))
 
 
 def read_element_map(file_name: str) -> list[list[int]] | None:

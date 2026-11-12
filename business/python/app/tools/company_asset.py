@@ -6,9 +6,11 @@ from ..knowledge import store
 from ..knowledge.availability import availability
 
 def read_company_asset(item_id:str)->str:
-    """精读本项目公司的资料：返回人工核对字段、出处、内容说明和当前核对全文；原件 OCR 是历史机器结果，当前值以本工具为准。item_id 来自 search_company_assets 的引用键 kb:<id>。"""
+    """精读本项目公司的资料：返回人工核对字段、出处、内容说明和当前核对全文；当前值以本工具为准。item_id 只填 search_company_assets 返回的原始 kb_ 开头 ID，不填 kb: 证据引用键或路径。"""
     ctx=runctx.current_run()
     if not ctx or not ctx.task_id:return '[资料读取失败] 当前会话没有项目'
+    if not item_id.startswith('kb_') or ':' in item_id or '/' in item_id:
+        return '[资料读取失败] item_id 须为原始 kb_ 开头 ID，不是 kb: 证据引用键或文件路径'
     try:
         state=require_confirmed(ctx.task_id)
         item=db.kb_get_item(item_id)

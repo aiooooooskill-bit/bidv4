@@ -1,3 +1,4 @@
+import {installBusinessToolScope} from './native/tool-scope.mjs';
 import {scopeChainOf,scopeOf} from '@deepseek-ai/dsh-scope';
 import {taskPathContext} from './native/business.mjs';
 import {toolFeedback} from './native/tool-feedback.mjs';
@@ -8,8 +9,7 @@ const statusTool='ooo_bidpliot_status';
 export const name='ooo-bidpliot-agent';export const inject=['tools','bidBusiness','agents','webServer','attachments','sessionQuery','subprocess','systemPrompt'];
 export const chatToolNames=[statusTool,'ooo_bidpliot_project','ooo_bidpliot_run','ooo_bidpliot_answer','ooo_bidpliot_read'];
 export function apply(ctx){
- const allowed=[...chatToolNames,...ctx.bidBusiness.toolNames,'read','read_image','read_source','write','edit','glob','grep','skill','ask_user_question','parse_document','task','prepare_review_documents','select_evidence','save_review_report'];
- ctx.tools.presentAs('native');
+ const allowed=[...chatToolNames,...ctx.bidBusiness.toolNames,'read','read_image','read_source','write','edit','glob','grep','skill','ask_user_question','parse_document','task','run_body_writers','prepare_review_documents','save_review_report','run_parallel_analysis','next_analysis_topic','read_analysis_notes','submit_analysis_note_review'];
  // The host chat treats relative Markdown links as local files. Use the
  // official Web runtime's loopback address, without exposing its auth token.
  const link=path=>new URL(path,'http://127.0.0.1:'+ctx.webServer.port).href;
@@ -32,7 +32,7 @@ export function apply(ctx){
     if(!c.tools.get('edit_docx',agent))return project;
     const children=c.subagents.config.maxActiveSubagents.get(),tools=c.agentLoop.config.maxParallelToolCalls.get();
     return project+'\nDSH 正文派发容量：'+Math.min(children,tools)+' 个独立任务/波（子代理激活上限 '+children+'，工具并行上限 '+tools+'）。';
-   }});c.systemPrompt.context({name:'bid-tool-recovery',order:901,required:true,text:()=>taskForAgent(agent)?toolFeedback(agent.session?.snapshotEvents?.()??[]):''});c.tools.restrict({allow:allowed})});
+   }});c.systemPrompt.context({name:'bid-tool-recovery',order:901,required:true,text:()=>taskForAgent(agent)?toolFeedback(agent.session?.snapshotEvents?.()??[]):''});c.tools.restrict({allow:allowed});installBusinessToolScope(c,agent,allowed)});
    installed.set(agent,fiber);return fiber;
   }finally{installing.delete(agent)}
  };

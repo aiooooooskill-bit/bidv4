@@ -8,7 +8,7 @@ from ..markdown import list_items, sections
 from ..source_lines import split_source_lines
 from .validate_analysis import citation_ranges
 
-_FIELD = re.compile(r'^\s*(交付形态|依据|概述)\s*=\s*(.*?)\s*$')
+_FIELD = re.compile(r'^\s*(交付形态|依据|概述|要求|年度)\s*=\s*(.*?)\s*$')
 _MODES = {'正文编写', '模板或附件填充', '目录容器', '混合', '待核验'}
 _PREFIX = re.compile(r'^\s*(?:(?:第[一二三四五六七八九十百千万零〇两\d]+(?:章|节|篇|部分|部|卷))\s*[、.．:：]?\s*|[（(][一二三四五六七八九十百零〇两\d]+[）)]\s*|[一二三四五六七八九十百零〇两]+[、.．]\s*|(?:\d{1,3}(?:[.．]\d{1,3})+(?:[、.．)）\s]+|(?=[^\d.．]))|\d{1,3}[、.．)）\s]+))')
 
@@ -23,7 +23,10 @@ def parse_direct_documents(markdown):
     for heading, body in sections(markdown, 1, source=markdown):
         if not re.match(r'^响应文件[：:]', heading.title):
             continue
-        name = re.sub(r'^响应文件[：:]\s*', '', heading.title).strip()
+        label = re.sub(r'^响应文件[：:]\s*', '', heading.title).strip()
+        name, sep, file_id = label.partition(' :: 文件=')
+        if not sep or not re.fullmatch(r'F[1-9]\d*', file_id):
+            raise ValueError('响应文件一级标题须保留编排表的文件编号，如「# 响应文件：响应文件 :: 文件=F1」')
         if not name or any(d['name'] == name for d in documents):
             raise ValueError('响应文件名称为空或重复：' + name)
         parts = list(sections(body, 2, source=markdown))
@@ -58,6 +61,15 @@ def parse_direct_documents(markdown):
                 raise ValueError('未知交付形态：' + mode)
             node = {'目录名称': title.strip(), '交付形态': mode,
                     '依据': fields.get('依据', ''), '节点概述': fields.get('概述', ''), 'children': []}
+            if '要求' in fields:
+                ids = re.split(r'[、,，\s]+', fields['要求'])
+                if any(not re.fullmatch(r'(?:P[1-9]\d*|R[1-9]\d*[a-z]?)', value) for value in ids) or len(set(ids)) != len(ids):
+                    raise ValueError(title + '：要求须填写编排表的 P 或 R 编号，多个编号用顿号分隔')
+                node['要求编号'] = ids
+            if '年度' in fields:
+                if not re.fullmatch(r'(?:19|20)\d{2}', fields['年度']):
+                    raise ValueError(title + '：财报节点年度须为一个四位会计年度')
+                node['会计年度'] = fields['年度']
             while stack[-1][0] >= item.depth:
                 stack.pop()
             stack[-1][1].append(node)
@@ -70,7 +82,7 @@ def parse_direct_documents(markdown):
         from .body_contract import assign_section_identities
         assign_section_identities(nodes)
         scope = _before_section(body, '目录').strip()
-        documents.append({'name': name, 'scope': scope, 'directory': nodes})
+        documents.append({'name': name, 'file_id': file_id, 'scope': scope, 'directory': nodes})
     if not documents:
         raise ValueError('未找到响应文件目录')
     return documents
@@ -82,7 +94,7 @@ def attach_direct_evidence(docs, source_names, work):
     for name in source_names:
         path = Path(work) / 'parse' / name / (name + '.md')
         if path.is_file():
-            lines[name] = len(split_source_lines(path.read_text(encoding='utf-8')))
+            lines[name] = len(split_source_lines(path.read_bytes().decode('utf-8')))
     issues = []
     for doc in docs:
         for node in _walk(doc['directory']):

@@ -77,12 +77,20 @@ def assemble_tender() -> str:
         task_id = ctx.task_id if ctx else None
         if not task_id:
             return '[组装失败] 缺少任务上下文'
-        from ..services.outline_contract import _load, _validated
+        from ..services.outline_contract import _load, _validated, record_publication
+        from ..services.outline_requirements import compilation_rows, delivery_checklist, scaffold
+        from ..services.source_evidence import active
         out_root = work_dir(task_id)
         value = _load(task_id)
-        docs = _validated(task_id, value)
-        content = {'response_documents': docs, 'meta': _parse_meta((out_root/'outline/tender-response-docs.md').read_text())}
+        record = active(task_id, ctx.conversation_id, kinds=('outline',))
+        if record['action_id'] != value['action_id'] or not value.get('compilation'):
+            return '[组装失败] 请先提交本轮目录编排'
+        rows = compilation_rows(task_id, value['compilation'])
+        docs = _validated(task_id, value, rows=rows)
+        draft = scaffold(rows)
         _, previous, _ = body_contract.load_directory(task_id)
+        content = {'response_documents': docs, 'delivery_checklist': delivery_checklist(rows),
+                   'meta': previous.get('meta', {}) if isinstance(previous, dict) else _parse_meta(draft)}
         if isinstance(previous, dict):
             content.update({k: previous[k] for k in ('numbering', 'page_target') if k in previous})
         options_path = out_root/'outline/.generation-options.json'
@@ -92,6 +100,7 @@ def assemble_tender() -> str:
         manifest = publish.publish_artifact(CONTRACT_KEY, content, display_name=None,
             source={'skill':'tender-outline', 'thread_id':ctx.conversation_id, 'run_id':ctx.run_id},
             task_id=task_id, conversation_id=ctx.conversation_id)
+        record_publication(task_id, value, draft)
         options_path.unlink(missing_ok=True)
         return '[组装发布成功] 投标目录（' + manifest['artifact_id'] + '）：目录已发布，后续按当前成果读取。'
     except (publish.PublishError, ValidationError, ValueError, OSError) as error:

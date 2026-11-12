@@ -41,17 +41,18 @@ export function BuildWorkspace({toolbarTarget,tid,flow,input,artifacts,disabled,
  const preparationNeeded=([{key:'guide',label:'写作指引',file:guide},{key:'promises',label:'关键事实与承诺',file:promises}] as const).filter(stage=>flow.build_preparation?.[stage.key]!=='ready');
  const stalePreparation=['guide','promises'].filter(stage=>flow.build_preparation?.[stage as 'guide'|'promises']==='stale');
  const complete=deliveryReady(flow);
- const failed=flow.execution?.state==='failed'&&!flow.execution.resolved,failedLabel=(actionNames[flow.execution?.kind??'']??'本轮执行')+'未完成';
+ const execution=['outline','guide','promises','body','revise','build'].includes(flow.execution?.kind??'')?flow.execution:null;
+ const failed=execution?.state==='failed'&&!execution.resolved,failedLabel=(actionNames[execution?.kind??'']??'本轮执行')+'未完成';
  const previewUrl=volume?`${BASE}/artifacts/${volume.artifact_id}/file?v=${volume.content_seq}`:orphan?bodyUrl(tid,orphan,flow.input_versions.revise):selectedBody?bodyUrl(tid,selectedBody,flow.input_versions.revise):null;
  const previewName=volume?volume.display_name+'.docx':orphan??selectedBody;
- const running=['running','needs_input'].includes(flow.execution?.state??'');
+ const running=['running','needs_input'].includes(execution?.state??'');
  const reviseReason=hasDirty?'请先保存当前修改，再修改当前章。':running?'当前任务尚未结束，请等待或停止后再修改。':disabled?'当前操作尚未结束，请稍后再修改。':!selectedBody?'本章尚无正文，请先生成当前章。':!prepared?'修改当前章前，请先完成以下写作准备。':undefined;
  const buildPhase=flow.build_preparation?.guide!=='ready'?'准备写作指引':flow.build_preparation?.promises!=='ready'?'准备关键事实与承诺':'逐章生成正文与合册';
- const pendingQuestion=flow.execution?.questions?.flatMap(g=>g.questions)[0];
- const panelNeeded=flow.execution?.state==='needs_input';
+ const pendingQuestion=execution?.questions?.flatMap(g=>g.questions)[0];
+ const panelNeeded=execution?.state==='needs_input';
  const visible=useWorkbenchVisible();
- const questionCount=flow.execution?.questions?.reduce((count,group)=>count+group.questions.length,0)??0,panelId=`preparation-panel-${tid}`;
- const panelIdentity=JSON.stringify([tid,panelNeeded?[flow.execution?.session_id,flow.execution?.questions]:null]);
+ const questionCount=execution?.questions?.reduce((count,group)=>count+group.questions.length,0)??0,panelId=`preparation-panel-${tid}`;
+ const panelIdentity=JSON.stringify([tid,panelNeeded?[execution?.session_id,execution?.questions]:null]);
  const [panelOpen,setPanelOpen]=useState(panelNeeded);
  const panelRef=useRef<HTMLElement>(null),panelToggle=useRef<HTMLButtonElement>(null);
  const closePanel=()=>{setPanelOpen(false);if(panelRef.current?.contains(document.activeElement))panelToggle.current?.focus()};
@@ -63,19 +64,19 @@ export function BuildWorkspace({toolbarTarget,tid,flow,input,artifacts,disabled,
   window.addEventListener('keydown',close);
   return()=>window.removeEventListener('keydown',close);
  },[visible,panelNeeded,panelOpen]);
- const phase=flow.execution?.state==='needs_input'?`等待${pendingQuestion?.header??'补充信息'}答复`:flow.execution?.kind==='body'?(flow.build_preparation?.guide!=='ready'?'准备写作指引':flow.build_preparation?.promises!=='ready'?'整理关键事实与承诺':`正在生成${flow.execution.sections?.map(displaySection).join('、')??'所选章节'}`):flow.execution?.kind==='build'?buildPhase:({outline:'正在生成目录',guide:'正在生成写作指引',promises:'正在生成关键事实与承诺',body:'正在生成章节',revise:'正在修改章节'} as Record<string,string>)[flow.execution?.kind??'']??'正在执行';
+ const phase=execution?.state==='needs_input'?`等待${pendingQuestion?.header??'补充信息'}答复`:execution?.kind==='body'?(flow.build_preparation?.guide!=='ready'?'准备写作指引':flow.build_preparation?.promises!=='ready'?'整理关键事实与承诺':`正在生成${execution.sections?.map(displaySection).join('、')??'所选章节'}`):execution?.kind==='build'?buildPhase:({outline:'正在生成目录',guide:'正在生成写作指引',promises:'正在生成关键事实与承诺',body:'正在生成章节',revise:'正在修改章节'} as Record<string,string>)[execution?.kind??'']??'正在执行';
  useEffect(()=>{if(selected&&!section){setSelected(null);setVolumeId(null)}},[selected,section]);
  const pick=(volume:string,title:string)=>{setSelected({volume,title});setVolumeId(null);setOrphan(null)};
  const accept=async()=>{if(!selected||locked||!prepared||accepting)return;setAccepting(true);try{await request(`/page-flow/${tid}/accept-section`,json('POST',{...selected,input_version:flow.input_versions.revise}));setAcceptedSection(noticeIdentity);clearNotice(tid+':accept-section');await onChanged()}catch(e){reportError(e,{id:tid+':accept-section',scope:tid,title:'章节依据确认未完成'})}finally{setAccepting(false)}};
  const openAction=(kind:NonNullable<typeof action>)=>{setInstruction('');setAction(kind)};
  const confirmRegenerate=async()=>{if(!regenerate||locked||busy||stalePreparation.length)return;if(await execute('body',[regenerate],{instruction:'重新生成当前章，按当前目录、写作指引与关键事实与承诺重写本章；仅重写此章，保留其他正文。'}))setRegenerate(null)};
- const stateLabel=syncing?'正在同步执行状态…':running?phase:complete?'标书已制作':failed?failedLabel:flow.execution?.state==='stopped'?'已停止':flow.execution?.resolved?(actionNames[flow.execution.kind]??'本轮成果')+'已就绪':flow.execution?.state==='completed'?'本轮已结束':'待开始';
- const {controls,form}=useExecutionControls({tid,execution:flow.execution,input,onChanged,hideStop:flow.workflow?.state==='running'||(flow.workflow?.state==='needs_input'&&flow.execution?.state==='needs_input'),layout:'build',stateLabel,statusState:syncing?'running':complete&&!running?'completed':undefined,progress:<>
+ const stateLabel=syncing?'正在同步执行状态…':running?phase:complete?'标书已制作':failed?failedLabel:execution?.state==='stopped'?'已停止':execution?.resolved?(actionNames[execution.kind]??'本轮成果')+'已就绪':execution?.state==='completed'?'本轮已结束':'待开始';
+ const {controls,form}=useExecutionControls({tid,execution:execution,input,onChanged,hideStop:flow.workflow?.state==='running'||(flow.workflow?.state==='needs_input'&&execution?.state==='needs_input'),layout:'build',stateLabel,statusState:syncing?'running':complete&&!running?'completed':undefined,progress:<>
   <div className="build-status-metrics" aria-label="制作进度"><span className="build-status-group"><span className="build-status-dot" data-state={flow.directory?'ready':'missing'} aria-hidden="true"/><span>{flow.directory?'目录已保存':'目录未生成'}</span>{flow.directory?<small>{directoryCount} 项</small>:null}</span><span className="build-status-group" aria-label={`正文生成进度：${generated} / ${total} 章`}><span>正文</span><strong>{generated} / {total}</strong><span>章</span></span><span className="build-status-group" aria-label={`整册就绪：${readyVolumes} / ${currentVolumes.length} 册`}><span>整册就绪</span><strong>{readyVolumes} / {currentVolumes.length}</strong><span>册</span></span><span className="build-status-group">{flow.directory?(flow.directory.content.page_target==null?'不限篇幅':`目标 ${flow.directory.content.page_target} 页`):'篇幅待设置'}</span></div>
   {unfinished||affected.length||hasDirty||failed?<div className="build-status-notes">{unfinished?<span>{unfinished} 章待完成</span>:null}{affected.length?<span data-tone="warning">{affected.length} 章待核对或更新</span>:null}{hasDirty?<strong data-tone="warning">请先保存当前修改，再发起制作操作。</strong>:null}{failed?<strong data-tone="error">{failedLabel}，请查看错误提示</strong>:null}</div>:null}
  </>});
- const tabs=<div className="bp-tabs">{[['directory','目录与章节'],['guide','写作指引'],['promises','关键事实与承诺'],].map(([key,label])=><button className="bp-tab" data-active={tab===key} key={key} onClick={()=>{if(tab!==key)navigate(()=>setTab(key))}}>{label}</button>)}</div>;
- const toolbar=<><button className="bp-btn" disabled={locked} onClick={()=>setOutlineOpen(true)}>{flow.directory?'智能调整目录':'智能生成目录'}</button>
+ const tabs=<div className="bp-tabs">{[['directory','目录与章节'],['guide','写作指引'],['promises','关键事实与承诺']].map(([key,label])=><button className="bp-tab" data-active={tab===key} key={key} onClick={()=>{if(tab!==key)navigate(()=>setTab(key))}}>{label}</button>)}</div>;
+ const toolbar=<><button className="bp-btn" disabled={locked||!flow.analysis_current} title={!flow.analysis_current?'请先完成招标解读':undefined} onClick={()=>setOutlineOpen(true)}>{flow.directory?'智能调整目录':'智能生成目录'}</button>
    <button className="bp-btn" data-kind="primary" disabled={locked||!flow.bidder?.confirmed||flow.bidder?.stale||!flow.directory||!total||complete||!!stalePreparation.length} onClick={()=>void execute('build',[])}>{complete?'标书已制作':generated?'继续制作标书':'开始制作标书'}</button>
    <button className="bp-btn" disabled={locked||!generated} onClick={()=>void exportVolume()}>合册导出</button>
  </>;
@@ -87,7 +88,7 @@ export function BuildWorkspace({toolbarTarget,tid,flow,input,artifacts,disabled,
   {tab!=='directory'?tabs:null}
   {tab==='directory'?<div className="build-layout">
    <div className="directory-pane">{tabs}
-   {flow.directory?<DirectoryPanel tid={tid} value={flow.directory} onSaved={onChanged} locked={disabled} onSelect={pick} selected={selected} statuses={flow.body_sections}/>:<div className="bp-empty">点击“智能生成目录”，选择目标篇幅与编号方式。</div>}
+   {flow.directory?<DirectoryPanel tid={tid} value={flow.directory} onSaved={onChanged} locked={disabled} onSelect={pick} selected={selected} statuses={flow.body_sections}/>:<div className="bp-empty">{flow.analysis_current?'点击“智能生成目录”，选择目标篇幅与编号方式。':'完成招标解读后，可在这里生成投标目录。'}</div>}
    </div>
    <div className="chapter-pane"><div className="document-toolbar"><strong>{volume?.display_name??orphan?.split('/').pop()??section?.display_title??'Word 文档预览'}</strong><span className="bp-spacer"/>
     {volumeId||orphan?<button className="bp-btn" onClick={()=>{setVolumeId(null);setOrphan(null)}}>返回章节预览</button>:selected?<>
@@ -102,7 +103,7 @@ export function BuildWorkspace({toolbarTarget,tid,flow,input,artifacts,disabled,
 
 
    {previewUrl&&previewName?<SourcePreview key={previewUrl} name={previewName.endsWith('.docx')?previewName:previewName+'.docx'} url={previewUrl}/>:<div className="bp-empty">{selected?'本章节尚无正文。点击“生成当前章”可自动补齐写作准备并生成本章。':'点击左侧章节查看 Word 文档。'}</div>}
-   {currentVolumes.length?<div className="volume-files">{currentVolumes.map(v=>{const a=volumes.find(a=>a.artifact_id===v.artifact_id);return <div key={v.name}><strong>{v.name}</strong><span>{v.status==='ready'?'整册已就绪':v.status==='missing'?'待合册发布':'待重新合册'}</span>{a?<><button className="bp-btn" onClick={()=>{setVolumeId(a.artifact_id);setOrphan(null)}}>预览整册</button>{v.status==='ready'?<a className="bp-btn" href={`${BASE}/artifacts/${a.artifact_id}/file?v=${a.content_seq}`}>下载 Word</a>:null}</>:null}</div>})}</div>:null}
+   {currentVolumes.length?<div className="volume-files">{currentVolumes.map(v=>{const a=volumes.find(a=>a.artifact_id===v.artifact_id);return <div key={v.name}><strong>{v.name}</strong><span>{v.status==='ready'?'整册已就绪':v.status==='missing'?'待合册发布':'整册未就绪'}</span>{v.blockers?.length?<details><summary>查看待处理事项</summary><ul>{v.blockers.map((item,i)=><li key={i}>{item}</li>)}</ul></details>:null}{v.status==='stale'&&flow.body_files.includes(v.path)?<button className="bp-btn" onClick={()=>{setVolumeId(null);setOrphan(v.path)}}>预览整册草稿</button>:null}{a?<><button className="bp-btn" onClick={()=>{setVolumeId(a.artifact_id);setOrphan(null)}}>{v.status==='ready'?'预览整册':'预览历史整册'}</button>{v.status==='ready'?<a className="bp-btn" href={`${BASE}/artifacts/${a.artifact_id}/file?v=${a.content_seq}`}>下载 Word</a>:null}</>:null}</div>})}</div>:null}
    {historicalVolumes.length?<details className="retained-files"><summary>{historicalVolumes.length} 份历史整册已保留</summary>{historicalVolumes.map(a=><div key={a.artifact_id}><span>{a.display_name}</span><button className="bp-btn" onClick={()=>{setVolumeId(a.artifact_id);setOrphan(null)}}>预览历史整册</button><a className="bp-btn" href={`${BASE}/artifacts/${a.artifact_id}/file?v=${a.content_seq}`}>下载历史整册</a></div>)}</details>:null}
    {flow.orphan_body_files?.length?<details className="retained-files"><summary>{flow.orphan_body_files.length} 份正文已不在当前目录中，文件已保留</summary>{flow.orphan_body_files.map(path=><button className="bp-btn" key={path} onClick={()=>{setOrphan(path);setVolumeId(null)}}>{path.split('/').pop()}</button>)}</details>:null}
    </div>

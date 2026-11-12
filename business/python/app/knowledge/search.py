@@ -9,7 +9,7 @@ def search_assets(query, *, company_id='all', doc_type=None, limit=32):
     if not query:
         return []
     expr = fts.build_match_expr(query)
-    hits = db.kb_search_segments(expr, limit=limit, domain='kb', company_id=company_id, doc_type=doc_type, exclude_identity=True) if expr else []
+    hits = db.kb_search_segments(expr, limit=limit, domain='kb', company_id=company_id, doc_type=doc_type, exclude_identity=True, distinct_items=True) if expr else []
     words = fts.query_words(query)
     name_query = query.casefold()
     locators = []

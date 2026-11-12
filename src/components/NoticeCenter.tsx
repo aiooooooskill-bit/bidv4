@@ -28,6 +28,12 @@ export function putNotice(n:TaskNotice,showToast=false){
   emit();
 }
 export function clearNotice(id:string){if(!dismissed.has(id)&&!items.some(n=>n.id===id)&&toast?.id!==id)return;dismissed.delete(id);items=items.filter(n=>n.id!==id);if(toast?.id===id)toast=null;emit();}
+export function showParseNotice(tid:string,name:string,parse?:{status:'ready'|'needs_ocr'|'failed';detail?:string}){
+  if(!parse)return;
+  const id=tid+':source-parse:'+name;
+  if(parse.status==='ready'){clearNotice(id);return}
+  putNotice({id,scope:tid,kind:'warning',title:parse.status==='needs_ocr'?'文件含待识别内容':'文件解析未完成',message:parse.status==='needs_ocr'?'文件已保存；扫描页或图片需要在开始解读时使用支持图片输入的模型识别。':'文件已保存，但文字提取未完成。开始解读时会重新尝试；请检查原件。',detail:parse.detail},true);
+}
 function dismissNotices(notices:TaskNotice[]){
   const ids=new Set(notices.map(n=>n.id));
   // Only state-derived notices can return without a new user operation.

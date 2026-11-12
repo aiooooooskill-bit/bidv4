@@ -5,8 +5,44 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT, WD_TAB_LEADER
 from docx.enum.style import WD_STYLE_TYPE
+from docx.enum.section import WD_SECTION_START
 from docx.shared import Cm, Pt
-from .document_format import fonts
+from .document_format import black, fonts
+
+
+def add_cover(doc, project, volume, bidder):
+    if 'Title' not in doc.styles:
+        doc.styles.add_style('Title', WD_STYLE_TYPE.PARAGRAPH, builtin=True)
+    title = doc.add_paragraph(project, style='Title')
+    title.paragraph_format.space_before = Pt(92)
+    lines = [(title, 24)]
+    lines.append((doc.add_paragraph(volume or '投标响应文件'), 18))
+    company = doc.add_paragraph(bidder['company']['name'])
+    company.paragraph_format.space_before = Pt(36)
+    lines.extend(((company, 14), (doc.add_paragraph(bidder['sign_date']), 14)))
+    for paragraph, size in lines:
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        for run in paragraph.runs:
+            properties = run._r.get_or_add_rPr()
+            fonts(properties, '宋体', size)
+            black(properties)
+
+
+def clear_cover_breaks(elements):
+    for element in elements:
+        for paragraph in element.iter(qn('w:p')):
+            paragraph.get_or_add_pPr().get_or_add_pageBreakBefore().val = False
+        for br in list(element.iter(qn('w:br'))):
+            if br.get(qn('w:type')) == 'page':
+                br.getparent().remove(br)
+
+
+def start_page(element):
+    paragraph = element
+    if element.tag != qn('w:p'):
+        paragraph = OxmlElement('w:p')
+        element.addprevious(paragraph)
+    paragraph.get_or_add_pPr().get_or_add_pageBreakBefore().val = True
 
 
 def field(p, code, value):
@@ -90,21 +126,18 @@ def insert_toc(doc, anchor, entries):
     return heading._p,rows
 
 
-def configure_sections(doc,toc_start,has_cover,selected):
-    if has_cover:
-        previous=toc_start.getprevious()
-        if previous is None:
-            previous=OxmlElement('w:p');toc_start.addprevious(previous)
-        if previous.tag!=qn('w:p'):
-            p=OxmlElement('w:p');previous.addnext(p);previous=p
-        section=deepcopy(doc.sections[-1]._sectPr)
-        for tag in ('footerReference','headerReference','titlePg','pgNumType'):
-            for e in list(section.findall(qn('w:'+tag))):section.remove(e)
-        typ=section.find(qn('w:type'))
-        if typ is None:typ=OxmlElement('w:type');section.append(typ)
-        typ.set(qn('w:val'),'nextPage')
-        previous.get_or_add_pPr().append(section)
-    # 总页数引用正文最后的书签，跨多节连续编号也能排除任意页数的封面。
+def configure_sections(doc,toc_start,selected):
+    previous=toc_start.getprevious()
+    if previous is None:
+        raise ValueError('合册缺少首页封面')
+    if previous.tag!=qn('w:p'):
+        p=OxmlElement('w:p');previous.addnext(p);previous=p
+    section=deepcopy(doc.sections[-1]._sectPr)
+    for tag in ('footerReference','headerReference','titlePg','pgNumType'):
+        for e in list(section.findall(qn('w:'+tag))):section.remove(e)
+    previous.get_or_add_pPr().append(section)
+    doc.sections[-1].start_type = WD_SECTION_START.NEW_PAGE
+    # 总页数引用正文最后的书签，封面独立于计页范围。
     paragraphs = list(doc.element.body.iter(qn('w:p')))
     if not paragraphs:
         raise ValueError('合册没有可编号的正文')
@@ -114,14 +147,13 @@ def configure_sections(doc,toc_start,has_cover,selected):
     while end_name in existing:
         number+=1;end_name='_TenderCountedEnd'+str(number)
     bookmark(paragraphs[-1],end_name,number)
-    counted_start = 1 if has_cover else 0
     for i,sec in enumerate(doc.sections):
         sec.different_first_page_header_footer=False
         for footer in (sec.footer,sec.even_page_footer,sec.first_page_footer):
             footer.is_linked_to_previous=False
             for e in list(footer._element):footer._element.remove(e)
             p=footer.add_paragraph()
-            if has_cover and i==0:continue
+            if i==0:continue
             spec={'font':'宋体','font_size':10.5,'alignment':'center',**selected.get('footer',{})}
             p.alignment={'center':WD_ALIGN_PARAGRAPH.CENTER,'left':WD_ALIGN_PARAGRAPH.LEFT,'right':WD_ALIGN_PARAGRAPH.RIGHT}[spec['alignment']]
             p.paragraph_format.line_spacing=Pt(spec['line_spacing']) if spec.get('spacing_rule')=='exact' else spec.get('line_spacing',1.0)
@@ -130,11 +162,11 @@ def configure_sections(doc,toc_start,has_cover,selected):
                 if part in ('{PAGE}','{TOTAL}'):field(p,'PAGE' if part=='{PAGE}' else 'PAGEREF '+end_name+' \\* Arabic','')
                 else:p.add_run(part)
             for run in p.runs:fonts(run._r.get_or_add_rPr(),spec['font'],spec['font_size'])
-        if has_cover and i==0:continue
+        if i==0:continue
         num=sec._sectPr.find(qn('w:pgNumType'))
         if num is None:num=OxmlElement('w:pgNumType');sec._sectPr.append(num)
         num.attrib.pop(qn('w:start'),None)
-        if i==counted_start:num.set(qn('w:start'),'1')
+        if i==1:num.set(qn('w:start'),'1')
         num.set(qn('w:fmt'),'decimal')
     settings=doc.settings.element
     update=settings.find(qn('w:updateFields'))
@@ -142,7 +174,7 @@ def configure_sections(doc,toc_start,has_cover,selected):
     update.set(qn('w:val'),'true')
 
 
-def finalize(doc,path,rows,has_cover,selected,has_toc):
+def finalize(doc,path,rows):
     """校验可更新的Word结构，不伪造分页缓存，也不运行外部排版器。"""
     from .export_validation import verify
     from . import page_references
@@ -151,7 +183,7 @@ def finalize(doc,path,rows,has_cover,selected,has_toc):
         details = '；'.join('表'+str(r['table']+1)+'第'+str(r['row']+1)+'行：'+r['reason'] for r in unresolved)
         raise ValueError(f'有{len(unresolved)}处资料页码未能建立自动引用，未发布整册；须补齐实际附件及对应关系：'+details)
     doc.save(path)
-    verification = verify(path,rows,has_cover,selected,has_toc)
+    verification = verify(path,rows)
     return {'field_update':'on_open','pagination_calculated':False,
             'headings':[{'title':r['title'],'bookmark':r['name']} for r in rows],
             'page_references':[{k:v for k,v in ref.items() if k not in ('first','last')} for ref in references],

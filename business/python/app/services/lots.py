@@ -49,25 +49,35 @@ def selection(tid):
 
 def candidates(tid):
     path = artifact_store.meta_dir(tid) / 'lot-candidates.json'
-    structure = artifact_store.work_dir(tid) / 'analysis/structure.md'
-    if not path.is_file() or not structure.is_file():
+    if not path.is_file():
         return None
     value = json.loads(path.read_text(encoding='utf-8'))
-    if value['source_version'] != page_flow.analysis_source_version(tid) or value['structure_hash'] != page_flow.file_hash(structure):
+    from .lot_analysis import sources, source_basis
+    if value['source_version'] != page_flow.analysis_source_version(tid) or value.get('sources') != source_basis(sources(tid)):
         return None
     return value
 
 
+def package_kind(tid):
+    """Use the source-bound discovery result for the project and each lot."""
+    lot = metadata(tid)
+    parent = lot['parent_id'] if lot else tid
+    result = candidates(parent)
+    return result['kind'] if result else None
+
+
 def candidate_description(tid,evidence):
-    """Describe issued references as source text, never expose opaque IDs."""
-    from .source_evidence import resolve,documents,REFERENCE_TOKEN
-    if not re.search(REFERENCE_TOKEN,evidence):return evidence
+    """Describe model-provided source line references using the current parsed files."""
+    from .source_evidence import active, bind_line_reference, resolve, documents, LINE_REFERENCE_TOKEN
+    if not re.search(LINE_REFERENCE_TOKEN,evidence):return evidence
     identifiers=evidence
     for doc in documents(tid,'analysis'):identifiers=identifiers.replace(doc['name'],'')
-    keys=list(dict.fromkeys(re.findall(REFERENCE_TOKEN,identifiers)))
-    if not keys:return evidence
+    references=list(dict.fromkeys(re.findall(LINE_REFERENCE_TOKEN,identifiers)))
+    if not references:return evidence
     sources={};quotes=[]
-    for key in keys:
+    record=active(tid)
+    for reference in references:
+        key=bind_line_reference(tid,'analysis',reference,record['action_id'])
         value,text=resolve(tid,key,'analysis')
         if value['kind']!='tender':raise BusinessError(422,'采购包识别只能使用当前招标原文依据')
         place=f'L{value["start"]}'+(f'-L{value["end"]}' if value['end']!=value['start'] else '')
@@ -84,11 +94,9 @@ def confirm_none(tid, expected_version):
     value = candidates(tid)
     if value and value['kind'] != 'uncertain':
         raise BusinessError(409, '标项识别结果已变化，请刷新后重试')
-    structure = artifact_store.work_dir(tid) / 'analysis/structure.md'
-    if not structure.is_file():
-        raise BusinessError(409, '请先完成项目解读')
+    from .lot_analysis import sources, source_basis
     value = {'kind': 'none', 'lots': [], 'source_version': page_flow.analysis_source_version(tid),
-             'structure_hash': page_flow.file_hash(structure), 'confirmed_by_user': True}
+             'sources': source_basis(sources(tid)), 'confirmed_by_user': True}
     artifact_store._atomic_write(artifact_store.meta_dir(tid) / 'lot-candidates.json', json.dumps(value, ensure_ascii=False))
     return value
 

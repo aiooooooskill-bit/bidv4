@@ -3,6 +3,7 @@ import hashlib
 import re
 from zipfile import ZipFile
 from docx import Document
+from docx.enum.section import WD_SECTION_START
 from docx.oxml.ns import qn
 
 
@@ -38,7 +39,7 @@ def fields(element, *, require_closed=True):
     return result
 
 
-def verify(path, rows, has_cover, selected, has_toc):
+def verify(path, rows):
     document = Document(path)
     generated = {row['name']:row for row in rows if row['name']}
     unresolved=[row['title'] for row in rows if not row['name']]
@@ -47,8 +48,15 @@ def verify(path, rows, has_cover, selected, has_toc):
     if len(bookmarks)!=len(starts):
         raise ValueError('Word中存在重名书签，无法安全更新页码')
     body_fields=fields(document.element.body)
-    if sum(bool(re.match(r'\s*TOC\b',f['code'])) for f in body_fields)!=(1 if has_toc else 0):
+    if sum(bool(re.match(r'\s*TOC\b',f['code'])) for f in body_fields)!=1:
         raise ValueError('导出文档的目录域与目录设置不一致')
+    headings = [p for p in document.paragraphs if p.style.name == 'TOC Heading']
+    if len(headings) != 1 or headings[0].text != '目录':
+        raise ValueError('导出文档须有唯一的自动目录页')
+    previous = headings[0]._p.getprevious()
+    if (previous is None or previous.find('./'+qn('w:pPr')+'/'+qn('w:sectPr')) is None
+            or len(document.sections) != 2 or document.sections[-1].start_type != WD_SECTION_START.NEW_PAGE):
+        raise ValueError('目录须紧随独立封面并从新页开始')
     actual={}
     for p in document.paragraphs:
         for ref in fields(p._p,require_closed=False):
@@ -70,8 +78,8 @@ def verify(path, rows, has_cover, selected, has_toc):
     update=document.settings.element.find(qn('w:updateFields'))
     if update is None or update.get(qn('w:val'))!='true':
         raise ValueError('Word缺少打开时更新域设置')
-    first=1 if has_cover else 0
-    if has_cover and any(fields(s.footer._element) for s in document.sections[:first]):
+    first=1
+    if fields(document.sections[0].footer._element):
         raise ValueError('封面仍有页码域')
     for i,section in enumerate(document.sections[first:],first):
         numbers=section._sectPr.find(qn('w:pgNumType'))

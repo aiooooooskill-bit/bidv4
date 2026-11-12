@@ -11,6 +11,7 @@ from ..source_lines import split_source_lines
 from ..artifact_store import RESTORE_KEEP
 from ..work_paths import resolve_work_path, is_within
 from .edit_guard import require_idle
+from . import lots
 _RESTORE_KEEP = RESTORE_KEEP
 _REVISED_RE = re.compile('修订=用户')
 _REVISED_FIELD_RE = re.compile('\\s*\\|修订=[^|>]*')
@@ -132,7 +133,7 @@ async def read_meta(task_id: str, path: str):
     if not target.is_file():
         raise BusinessError(status_code=404, detail='工作文件不存在')
     _reject_docx(target, writing=False)
-    text = target.read_text(encoding='utf-8')
+    text = target.read_bytes().decode('utf-8') if path.startswith('parse/') else target.read_text(encoding='utf-8')
     return {'hash': _hash(text), 'revised': _revised(text), 'editable': _editable(task_id, target), 'has_restore': _has_restore(target)}
 
 async def read_content(task_id: str, path: str, start: int | None=None, end: int | None=None):
@@ -151,17 +152,20 @@ async def read_content(task_id: str, path: str, start: int | None=None, end: int
         raise BusinessError(status_code=422, detail='start/end 行号须成对提供')
     if start is not None and (start < 1 or end < start):
         raise BusinessError(status_code=422, detail='行号区间无效')
-    text = target.read_text(encoding='utf-8')
+    text = target.read_bytes().decode('utf-8') if path.startswith('parse/') else target.read_text(encoding='utf-8')
     resp = {'content': text, 'hash': _hash(text), 'revised': _revised(text), 'editable': _editable(task_id, target), 'has_restore': _has_restore(target)}
     if path.startswith('analysis/'):
         from .source_evidence import _bindings, digest
         binding=_bindings(task_id).get(path)
         resp['evidence_bindings']=binding['cells'] if binding and binding['hash']==digest(text) else []
     if start is not None:
-        lines = text.split('\n')
+        lines = split_source_lines(text) if path.startswith('parse/') else text.split('\n')
         total = len(lines)
-        s, e = (min(start, total), min(end, total))
-        resp['content'] = '\n'.join(lines[s - 1:e])
+        if path.startswith('parse/'):
+            resp['content'] = '\n'.join(lines[start - 1:min(end, total)])
+        else:
+            s, e = (min(start, total), min(end, total))
+            resp['content'] = '\n'.join(lines[s - 1:e])
         resp['total_lines'] = total
     return resp
 
@@ -269,6 +273,11 @@ async def write_content(body: WorkbenchWrite):
     if target.parent == (root / 'analysis').resolve():
         from .report_markdown import for_task
         submitted = for_task(body.task_id, 'analysis', submitted)
+        from .outline_requirements import check_analysis_table
+        try:
+            check_analysis_table(target.stem, submitted)
+        except ValueError as error:
+            raise BusinessError(422, str(error)) from error
     if target.parent == (root / 'analysis').resolve():
         from ..config import data_dir
         from .page_flow import file_hash
@@ -292,15 +301,21 @@ async def write_content(body: WorkbenchWrite):
             if value.get('file_hash')==_hash(current):
                 value['file_hash']=_hash(text)
                 artifact_store._atomic_write(receipt,json.dumps(value,ensure_ascii=False))
+    elif stage == 'guide':
+        from .build_state import save_user_guide
+        try:
+            save_user_guide(body.task_id, target, current, text)
+        except ValueError as error:
+            raise BusinessError(422, str(error)) from error
+    elif stage == 'promises' and lots.metadata(body.task_id):
+        from .lot_inputs import save_user_content
+        save_user_content(body.task_id, text, body.base_hash)
     else:
         artifact_store._atomic_write(target, text)
-    if stage == 'promises':
-        from . import lot_inputs
-        lot_inputs.user_content(body.task_id, text, body.base_hash, saved=True)
     if evidence_version is not None:
         evidence_version['analysis_hash'] = _hash(text)
         artifact_store._atomic_write(evidence_sidecar, json.dumps(evidence_version, ensure_ascii=False))
-    if stage:
+    if stage == 'promises':
         from .build_state import record_preparation
-        record_preparation(body.task_id, stage, evidence_hash=_hash(text) if stage == 'promises' else body.base_hash)
+        record_preparation(body.task_id, stage, evidence_hash=_hash(text))
     return {'ok': True, 'hash': _hash(text)}

@@ -3,7 +3,7 @@ import json
 from .. import artifact_store, db
 from . import page_flow
 from . import bidder
-from ..tools.body_contract import body_nodes_for_task, multi_volume, volume_key, sanitize_name, document_name, section_identity, _iter_nodes, NON_PROSE_DELIVERY
+from ..tools.body_contract import body_nodes_for_task, multi_volume, volume_key, sanitize_name, document_name, section_identity
 
 
 def read(tid):
@@ -15,29 +15,10 @@ def save(tid, value):
     artifact_store._atomic_write(artifact_store.work_dir(tid) / 'body/.build-state.json', json.dumps(value, ensure_ascii=False))
 
 
-def guide_reference_issues(tid, content, evidence_hash=None):
-    """Check explicit source and line ranges in arbitrary Markdown without table assumptions."""
-    from ..source_lines import split_source_lines
-    from ..tools.validate_analysis import _known_file_spans, _L_RANGE
-    selected = page_flow.source_selection(tid)
-    names = [name for name in [selected['main'], *(s['file'] for s in selected['supplements'])] if name]
-    root = artifact_store.work_dir(tid)
-    limits = {}
-    for name in names:
-        parsed = root / 'parse' / name / (name + '.md')
-        if parsed.is_file():
-            limits[name] = len(split_source_lines(parsed.read_text(encoding='utf-8')))
-    issues = []
-    for line_number, line in enumerate(content.splitlines(), 1):
-        matched = {name for _, _, name in _known_file_spans(line, names)}
-        if len(matched) != 1:
-            continue
-        name = next(iter(matched))
-        for match in _L_RANGE.finditer(line):
-            for value in match.groups():
-                if value and (name not in limits or int(value) > limits[name]):
-                    issues.append(f'写作指引.md:{line_number} 引用 {name} 的 L{value} 无法在当前解析稿中定位')
-    return issues
+def guide_reference_issues(tid, content, evidence_hash=None, *, preflight=True):
+    """逐章选材契约的统一校验入口，不把素材范围当成招标文件行号。"""
+    from .writing_plan import issues
+    return issues(tid, content, preflight=preflight)
 
 
 def sections(tid):
@@ -48,15 +29,31 @@ def sections(tid):
     result = []
     state = read(tid)
     owned = set(state.get('sections', {})) | set(state.get('pending_sections', {}))
+    def node_details(nodes, groups=()):
+        for node in nodes:
+            requirements = tuple(dict.fromkeys((*groups, *(node.get('要求编号') or []))))
+            yield section_identity(node), (node, requirements)
+            parents = requirements if node.get('交付形态') == '目录容器' else groups
+            yield from node_details(node.get('children') or [], parents)
+
+    details = {document_name(doc): dict(node_details(doc.get('directory') or [])) for doc in content['response_documents']}
     for vol, title, delivery in body_nodes_for_task(tid, content):
         path = 'body/' + (volume_key(vol) + '/' if multi_volume(content) else '') + sanitize_name(title) + '.docx'
         if title != '目录' and (delivery != '目录容器' or (artifact_store.work_dir(tid) / path).is_file() or path in owned):
-            node = next(node for doc in content['response_documents'] if document_name(doc) == vol for node in _iter_nodes(doc.get('directory') or []) if section_identity(node) == title)
-            result.append({'volume': vol, 'title': title, 'display_title': node['目录名称'], 'path': path})
+            node, requirements = details[vol][title]
+            result.append({'volume': vol, 'title': title, 'display_title': node['目录名称'], 'path': path,
+                           'evidence': str(node.get('依据') or '').strip() or '—', 'requirement_ids': requirements, 'accounting_year': node.get('会计年度'),
+                           'delivery': delivery})
     return result
 
 
 def section_basis(tid, section):
+    from . import writing_plan
+    try:
+        selected = [{key: row[key] for key in writing_plan.COLUMNS}
+                    for row in writing_plan.for_section(tid, section['path'])]
+    except (ValueError, FileNotFoundError):
+        return None  # 无有效逐章指引就没有当前依据；不解释旧格式。
     content = page_flow.directory(tid)['content']
     def find(nodes, ancestors=()):
         for node in nodes:
@@ -69,10 +66,19 @@ def section_basis(tid, section):
     doc = next(d for d in content['response_documents'] if document_name(d) == section['volume'])
     # 编号和树序只影响合册；正文依据按章节内容及共享规划比对。
     root = artifact_store.work_dir(tid)
-    shared = {f: page_flow.file_hash(root / f) if (root / f).is_file() else None for f in ('body/写作指引.md', 'body/关键事实与承诺.md')}
+    shared = {'plan': selected, 'materials': writing_plan.material_basis(selected),
+              'promises': page_flow.file_hash(root / 'body/关键事实与承诺.md')
+              if (root / 'body/关键事实与承诺.md').is_file() else None}
     from .asset_usage import basis as asset_basis
     from .source_usage import basis as reference_basis
-    return page_flow.digest({'references':reference_basis(tid,['guide','promises',section['path']]), 'assets':asset_basis(tid,['guide','promises',section['path']]), 'source_analysis': page_flow.outline_input_version(tid), 'planning': shared, 'bidder':bidder.basis(tid),
+    assets = asset_basis(tid,['guide','promises',section['path']])
+    selected_assets = {row['材料'] for row in selected if row['材料'].startswith('kb_')}
+    for stage in ('guide', 'promises'):
+        if stage in assets:
+            assets[stage] = {kid: value for kid, value in assets[stage].items() if kid in selected_assets}
+            if not assets[stage]:
+                assets.pop(stage)
+    return page_flow.digest({'references':reference_basis(tid,['guide','promises',section['path']]), 'assets':assets, 'source_analysis': page_flow.outline_input_version(tid), 'planning': shared, 'bidder':bidder.basis(tid),
                              'page_target': content.get('page_target'), 'volume': section['volume'],
                              'scope': doc.get('scope'), 'node': find(doc.get('directory', []))})
 
@@ -85,7 +91,7 @@ def snapshot(tid, versions=None):
     planning = {kind: 'missing' if not (root / path).is_file() else 'ready' if stored.get(kind) == stamps[kind] else 'stale' if stored.get(kind) else 'missing'
                 for kind, path in [('guide', 'body/写作指引.md'), ('promises', 'body/关键事实与承诺.md')]}
     guide_path = root / 'body/写作指引.md'
-    reference_issues = guide_reference_issues(tid, guide_path.read_text()) if guide_path.is_file() else []
+    reference_issues = guide_reference_issues(tid, guide_path.read_text(), preflight=False) if guide_path.is_file() else []
     if reference_issues and planning['guide'] == 'ready':
         planning['guide'] = 'stale'
     from . import lots
@@ -113,10 +119,11 @@ def snapshot(tid, versions=None):
         exists = (root / section['path']).is_file()
         basis = stored.get('sections', {}).get(section['path'])
         pending = stored.get('pending_sections', {}).get(section['path'])
-        status = 'missing' if not exists else 'draft' if pending else 'unverified' if not basis else 'ready' if basis == section_basis(tid, section) else 'stale'
         proof = stored.get('section_validations', {}).get(section['path'])
-        validated_actions = (proof['action_ids'] if status == 'ready' and proof and proof['basis'] == basis
-                            and proof['hash'] == page_flow.file_hash(root / section['path']) else [])
+        proof_current = exists and _section_proof_current(root, section['path'], basis, proof)
+        status = ('missing' if not exists else 'draft' if pending else 'unverified' if not proof_current
+                  else 'ready' if basis == section_basis(tid, section) else 'stale')
+        validated_actions = proof['action_ids'] if status == 'ready' else []
         items.append({**section, 'status': status, 'validated_action_ids': validated_actions,
                       'modified_at': (root / section['path']).stat().st_mtime_ns / 1_000_000 if exists else None})
     body_files = [p.relative_to(root).as_posix() for p in (root / 'body').rglob('*.docx') if not p.name.startswith('整本-')]
@@ -126,7 +133,7 @@ def snapshot(tid, versions=None):
             'volume_states': volume_states(tid, stored)}
 
 
-def preparation_stamp(tid, stage, versions=None):
+def preparation_stamp(tid, stage, versions=None, stored=None):
     root = artifact_store.work_dir(tid)
     path = root / ('body/写作指引.md' if stage == 'guide' else 'body/关键事实与承诺.md')
     directory = page_flow.directory(tid)
@@ -135,17 +142,22 @@ def preparation_stamp(tid, stage, versions=None):
     from .asset_usage import basis as asset_basis
     from .source_usage import basis as reference_basis
     inputs = {
-        'references':reference_basis(tid,['guide'] if stage=='guide' else ['guide','promises']),
-        'assets':asset_basis(tid,['guide'] if stage=='guide' else ['guide','promises']),
+        'references':reference_basis(tid,['guide'] if stage=='guide' else ['guide','promises'],stored),
+        'assets':asset_basis(tid,['guide'] if stage=='guide' else ['guide','promises'],stored),
         'bidder':page_flow.digest(basis(tid)),
         'sources': page_flow.analysis_source_version(tid),
         'analysis': page_flow.digest({f['path']: f['hash'] for f in page_flow.files(tid) if f['path'].startswith('analysis/')}),
         'directory': page_flow.digest({k: v for k, v in content.items() if k != 'numbering'}),
     }
+    from . import writing_plan
+    try:
+        inputs['materials'] = writing_plan.material_basis(writing_plan.read(tid))
+    except (ValueError, FileNotFoundError):
+        inputs['materials'] = {}
     if stage == 'promises':
         guide = root / 'body/写作指引.md'
         inputs['guide'] = page_flow.file_hash(guide) if guide.is_file() else None
-    versions = page_flow.input_versions(tid) if versions is None else versions
+    versions = page_flow.input_versions(tid, stored=stored) if versions is None else versions
     return {'basis': versions[stage], 'hash': page_flow.file_hash(path) if path.is_file() else None, 'inputs': inputs}
 
 
@@ -174,22 +186,75 @@ def validate_preparation(tid, stage, content, *, evidence_hash=None):
             raise ValueError('写作指引引用校验未通过：' + '；'.join(issues))
 
 
-def record_guide_write(tid, previous_hash, replace):
-    """只在本次模型实际写入后绑定引用；读取或重新校验旧文件不能推断其来源。"""
-    path = artifact_store.work_dir(tid) / 'body/写作指引.md'
+def begin_guide_candidate(tid, action):
+    """Pin the official guide and its inputs before editing the candidate."""
     with artifact_store.write_lock():
         value = read(tid)
-        current_hash = page_flow.file_hash(path)
-        if current_hash == previous_hash:
-            return
-        evidence = value.get('guide_evidence')
-        if replace:
-            value['guide_evidence'] = {'hash': current_hash}
-        elif evidence and evidence['hash'] == previous_hash:
-            evidence['hash'] = current_hash
-        else:
-            value.pop('guide_evidence', None)
+        if value.get('guide_candidate', {}).get('action') != action:
+            value['guide_candidate'] = {'action': action, 'baseline': preparation_stamp(tid, 'guide'), 'rejections': []}
+            save(tid, value)
+
+
+def submit_guide_candidate(tid, session, action):
+    root = artifact_store.work_dir(tid)
+    target = root / 'body/写作指引.md'
+    candidate = root / 'body/.guide-drafts' / (action + '.md')
+    if not candidate.is_file():
+        return '[校验未通过] 请先用 write 提交完整写作指引候选，再调用 validate_body。'
+    content = candidate.read_text(encoding='utf-8')
+    signature = page_flow.digest(content)
+    with artifact_store.write_lock():
+        value = read(tid)
+        current = value.get('guide_candidate', {})
+        if (current.get('action') != action or current['baseline'] != preparation_stamp(tid, 'guide')
+                or candidate.read_text(encoding='utf-8') != content):
+            return '[指引依据已变化] 请重新核对当前解读、目录、主体及已保存指引；正式指引保留。'
+        attempts = current['rejections']
+        if current.get('stopped'):
+            return current['stopped']
+        issues = guide_reference_issues(tid, content)
+        if issues:
+            repeated = any(item == signature for item in attempts)
+            stopped = repeated or len(attempts) >= 1
+            message = ('[指引准备终止] ' if stopped else '[校验未通过] ') + '\n'.join(
+                ['正式指引保留。' + ('重复提交同一候选或集中修正仍有问题。' if stopped else '请集中修正以下各项后重交一次。'),
+                 *issues])
+            attempts.append(signature)
+            if stopped:
+                current['stopped'] = message
+            save(tid, value)
+            return message
+        _commit_guide(tid, target, content, value, session)
+        return '[校验通过] 写作指引候选及依据已同时保存，可以继续整理承诺清单。'
+
+
+def _commit_guide(tid, target, content, value, session):
+    from .asset_usage import attach_reads
+    from .source_usage import record_use
+    before = target.read_text(encoding='utf-8') if target.is_file() else None
+    record_use(tid, value, 'guide', [], replace=True)
+    attach_reads(tid, value, 'guide', session, replace=True, guide_content=content)
+    try:
+        artifact_store._atomic_write(target, content)
+        value.pop('guide_candidate', None)
+        value['guide_evidence'] = {'hash': page_flow.file_hash(target)}
+        value['guide'] = preparation_stamp(tid, 'guide', stored=value)
         save(tid, value)
+    except Exception:
+        if before is None:
+            target.unlink(missing_ok=True)
+        else:
+            artifact_store._atomic_write(target, before)
+        raise
+
+
+def save_user_guide(tid, target, previous, content):
+    from .errors import BusinessError
+    with artifact_store.write_lock():
+        if target.read_text(encoding='utf-8') != previous:
+            raise BusinessError(409, '写作指引已变化，请读取最新版本后再保存')
+        validate_preparation(tid, 'guide', content)
+        _commit_guide(tid, target, content, read(tid), None)
 
 
 def record_preparation(tid, stage, session_id=None, *, evidence_hash=None):
@@ -204,6 +269,8 @@ def record_preparation(tid, stage, session_id=None, *, evidence_hash=None):
             raise ValueError('请先完成并校验当前写作指引')
         value = read(tid)
         from .asset_usage import attach_reads
+        from .source_usage import record_use
+        record_use(tid, value, stage, [], replace=True)
         try:
             attach_reads(tid,value,stage,session_id,replace=True)
         finally:
@@ -223,7 +290,10 @@ def record_section(tid, path):
     if section and (artifact_store.work_dir(tid) / path).is_file():
         with artifact_store.write_lock():
             value = read(tid)
-            value.setdefault('sections', {})[path] = section_basis(tid, section)
+            basis = section_basis(tid, section)
+            value.setdefault('sections', {})[path] = basis
+            value.setdefault('section_validations', {})[path] = {
+                'hash': page_flow.file_hash(artifact_store.work_dir(tid) / path), 'basis': basis, 'action_ids': []}
             value.setdefault('pending_sections', {}).pop(path, None)
             save(tid, value)
 
@@ -264,8 +334,17 @@ def _record_validation_locked(tid, path, section):
     pending = value.get('pending_sections', {}).get(path)
     if section and pending and pending['basis'] == section_basis(tid, section) and pending['hash'] == page_flow.file_hash(artifact_store.work_dir(tid) / path):
         value.setdefault('sections', {})[path] = pending['basis']
+        previous_proof = value.get('section_validations', {}).get(path, {})
+        action_ids = (previous_proof.get('action_ids', []) if previous_proof.get('hash') == pending['hash']
+                      and previous_proof.get('basis') == pending['basis'] else [])
+        value.setdefault('section_validations', {})[path] = {
+            'hash': pending['hash'], 'basis': pending['basis'], 'action_ids': action_ids}
         value['pending_sections'].pop(path)
         save(tid, value)
+
+
+def _section_proof_current(root, path, basis, proof):
+    return bool(basis and proof and proof['basis'] == basis and proof['hash'] == page_flow.file_hash(root / path))
 
 def volume_basis(tid, doc):
     content = page_flow.directory(tid)['content']
@@ -281,6 +360,39 @@ def volume_basis(tid, doc):
                              'page_target': content.get('page_target'),
                              'source_analysis': page_flow.outline_input_version(tid), 'bidder':bidder.basis(tid),
                              'files': {p: page_flow.file_hash(root / p) if (root / p).is_file() else None for p in paths}})
+
+
+def volume_blockers(tid, volume, stored=None):
+    from . import writing_plan
+    root = artifact_store.work_dir(tid)
+    if not (root / 'body/写作指引.md').is_file():
+        return ['写作指引尚未保存']
+    if stored is None:
+        stored = read(tid)
+    pending = stored.get('pending_sections', {})
+    try:
+        rows = writing_plan.read(tid)
+        requirements = writing_plan.publication_requirements(tid)
+        result = []
+        for section in sections(tid):
+            if section['volume'] != volume:
+                continue
+            path = section['path']
+            current = [r for r in rows if r['章节路径'] == path]
+            title = section['display_title']
+            if not current:
+                result.append(f'{title}：缺少本节写作指引')
+            if not (root / path).is_file():
+                result.append(f'{title}：正文尚未保存')
+            elif path in pending:
+                result.append(f'{title}：正文待校验')
+            elif (not _section_proof_current(root, path, stored.get('sections', {}).get(path), stored.get('section_validations', {}).get(path))
+                  or stored['sections'][path] != section_basis(tid, section)):
+                result.append(f'{title}：正文未按当前依据通过校验')
+            result.extend(f'{title}：{gap}' for gap in writing_plan.publication_gaps(requirements, current, section))
+        return result
+    except (ValueError, OSError) as error:
+        return [f'制作依据无法核对：{error}']
 
 
 def volume_states(tid, stored):
@@ -300,16 +412,13 @@ def volume_states(tid, stored):
         except ValueError:
             metadata = {}
         packaged_word = next((p for p in artifact_store.package_files(row['artifact_id'],row) if p.name==metadata.get('filename')),None) if row else None
-        exists = file.is_file() and packaged_word is not None
-        intact = exists and page_flow.file_hash(packaged_word)==metadata.get('sha256')
-        prefix = volume_key(name) + '/' if multi_volume(directory['content']) else ''
-        required = ['body/' + prefix + sanitize_name(title) + '.docx'
-                    for vol, title, delivery in body_nodes_for_task(tid, directory['content']) if vol == name
-                    if title != '目录' and delivery not in NON_PROSE_DELIVERY]
-        complete = all((artifact_store.work_dir(tid) / p).is_file() and p not in stored.get('pending_sections', {}) for p in required)
-        ready = intact and complete and stamp == {'basis': volume_basis(tid, doc), 'content_seq': row['content_seq'], 'hash': page_flow.file_hash(file)}
+        exists = file.is_file()
+        intact = exists and packaged_word is not None and page_flow.file_hash(packaged_word)==metadata.get('sha256')
+        blockers = volume_blockers(tid, name, stored)
+        ready = intact and not blockers and stamp == {'basis': volume_basis(tid, doc), 'content_seq': row['content_seq'], 'hash': page_flow.file_hash(file)}
         result.append({'name': name, 'path': path, 'artifact_id': row['artifact_id'] if row else None,
-                       'status': 'missing' if not exists else 'ready' if ready else 'stale'})
+                       'status': 'missing' if not exists else 'ready' if ready else 'stale',
+                       'blockers': blockers})
     return result
 
 

@@ -2,7 +2,7 @@ import {useEffect,useRef,useState} from 'react';
 import {useNavigationGuard} from './NavigationGuard';
 import {request,json,ApiError,type Flow} from '../api';
 import {numberTree,type NumberedNode} from '../lib/directoryNumbering';
-import {findInDocs,promote,demote,canDemote,moveSibling,moveTo,canMoveTo,findParent,type DirectoryData,type EditNode} from '../lib/directoryTree';
+import {findInDocs,promote,demote,canDemote,moveSibling,moveTo,canMoveTo,findParent,isFrontPage,type DirectoryData,type EditNode} from '../lib/directoryTree';
 import {displayText} from '../lib/displayText';
 import {reportError,clearNotice} from './NoticeCenter';
 import {Modal} from './Modal';
@@ -58,17 +58,18 @@ export function DirectoryPanel({tid,value,onSaved,onSelect,locked=false,selected
  const tree=(nodes:NumberedNode[],volume:string,docIndex:number,depth=0):React.ReactNode=>nodes.map(({node:n,prefix,children},i)=>{
   const branchKey=volume+':'+prefix+':'+n.目录名称;
   const id=n._id!,address=draft?node(draft,id):null,status=statuses?.find(s=>s.volume===volume&&s.title===identity(n))?.status;
+  const fixed=isFrontPage(n),automatic=fixed&&n.交付形态==='目录容器';
   return <div className="directory-node" key={n._id??depth+':'+i+':'+n.目录名称}>
-   <div className="directory-line">{children.length?<button className="directory-toggle" aria-label={(collapsed.has(branchKey)?'展开':'收起')+n.目录名称} aria-expanded={!collapsed.has(branchKey)} onClick={()=>setCollapsed(current=>{const next=new Set(current);next.has(branchKey)?next.delete(branchKey):next.add(branchKey);return next})}>{collapsed.has(branchKey)?'›':'⌄'}</button>:null}<span className="directory-number">{prefix}</span><button className="directory-title" data-active={selected?.volume===volume&&selected?.title===identity(n)} onClick={()=>{if(!children.length||status)onSelect(volume,identity(n))}}>{displayText(n.目录名称)}</button>
-    {n.交付形态?<span className="directory-kind">{n.交付形态}</span>:null}
-    {(!children.length||status)&&statuses?<span className="directory-file-state" data-state={status}>{n.目录名称==='目录'?'合册生成':status?stateLabels[status]:''}</span>:null}
-    {draft?<div className="directory-row-actions">
+   <div className="directory-line">{children.length?<button className="directory-toggle" aria-label={(collapsed.has(branchKey)?'展开':'收起')+n.目录名称} aria-expanded={!collapsed.has(branchKey)} onClick={()=>setCollapsed(current=>{const next=new Set(current);next.has(branchKey)?next.delete(branchKey):next.add(branchKey);return next})}>{collapsed.has(branchKey)?'›':'⌄'}</button>:null}<span className="directory-number">{prefix}</span><button className="directory-title" disabled={automatic} data-active={selected?.volume===volume&&selected?.title===identity(n)} onClick={()=>{if(!children.length||status)onSelect(volume,identity(n))}}>{displayText(n.目录名称)}</button>
+    {fixed?<span className="directory-kind">{n.目录名称==='封面'?'第 1 页':'第 2 页起'}</span>:n.交付形态?<span className="directory-kind">{n.交付形态}</span>:null}
+    {(!children.length||status)&&statuses?<span className="directory-file-state" data-state={status}>{automatic?'合册生成':status?stateLabels[status]:''}</span>:null}
+    {draft&&!fixed?<div className="directory-row-actions">
      <button className="directory-icon" aria-label={'编辑标题：'+n.目录名称} title="编辑标题" disabled={disabled} onClick={()=>openAction('rename',docIndex,id)}>✎</button>
      <button className="directory-icon" aria-label={'删除章节：'+n.目录名称} title="删除该章及其子级" disabled={disabled} onClick={()=>setRemove(id)}>×</button>
      <button className="directory-icon" aria-label={'更多操作：'+n.目录名称} title="更多操作" aria-expanded={menu===id} disabled={disabled} onClick={e=>{const rect=e.currentTarget.getBoundingClientRect();setMenuPosition({top:Math.max(8,Math.min(rect.bottom,window.innerHeight-310)),left:Math.max(8,Math.min(rect.right-184,window.innerWidth-192))});setMenu(menu===id?null:id)}}>⋯</button>
      {menu===id?<div className="directory-menu" style={menuPosition}>
       <button disabled={disabled||n.level>=5} onClick={()=>openAction('add',docIndex,id)}>添加子项</button>
-      {(['top','bottom','up','down'] as const).map((op,j)=><button key={op} disabled={disabled||!address||((op==='top'||op==='up')?address.index===0:address.index===address.list.length-1)} onClick={()=>{mutate(d=>moveSibling(d.response_documents??[],id,op));setMenu(null)}}>{['置顶','置底','上移','下移'][j]}</button>)}
+      {(['top','bottom','up','down'] as const).map((op,j)=><button key={op} disabled={disabled||!address||((op==='top'||op==='up')?address.index===address.list.findIndex(item=>!isFrontPage(item)):address.index===address.list.length-1)} onClick={()=>{mutate(d=>moveSibling(d.response_documents??[],id,op));setMenu(null)}}>{['置顶','置底','上移','下移'][j]}</button>)}
       <button disabled={disabled||!findParent(docs,id)?.parent} onClick={()=>{mutate(d=>promote(d.response_documents??[],id));setMenu(null)}}>提升级别</button>
       <button disabled={disabled||!canDemote(docs,id)} onClick={()=>{mutate(d=>demote(d.response_documents??[],id));setMenu(null)}}>降低级别</button>
       <button disabled={disabled} onClick={()=>openAction('move',docIndex,id)}>移动到其他父级</button>

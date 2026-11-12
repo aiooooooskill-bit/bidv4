@@ -17,7 +17,7 @@ from docx.parts.styles import StylesPart
 from docx.parts.comments import CommentsPart
 from docx.oxml.ns import qn
 
-TEXT_VIEW = 'current-revisions'
+TEXT_VIEW = 'current-revisions-symbols'
 
 
 def paragraph_text(element):
@@ -35,6 +35,18 @@ def paragraph_text(element):
             parts.append('\t')
         elif node.tag in (qn('w:br'), qn('w:cr')):
             parts.append('\n')
+        elif node.tag == qn('w:sym'):
+            font = node.get(qn('w:font'), '')
+            code = node.get(qn('w:char'), '')
+            try:
+                value = int(code, 16)
+            except ValueError:
+                parts.append(f'〔符号 {font} {code}〕')
+            else:
+                # Wingdings 2 symbols may use either the byte or its private-use form.
+                glyph = value - 0xF000 if 0xF000 <= value <= 0xF0FF else value
+                symbol = {0x52: '☑', 0xA3: '□'}.get(glyph) if font.casefold() == 'wingdings 2' else None
+                parts.append(symbol or f'〔符号 {font} 0x{value:04X}〕')
         for child in node:
             collect(child)
     collect(element)

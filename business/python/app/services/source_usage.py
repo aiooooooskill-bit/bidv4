@@ -1,4 +1,4 @@
-"""Track references actually read during writing, rather than every uploaded file."""
+"""Track explicitly adopted text references and injected files per section; browsing has no side effects."""
 from pathlib import Path
 from .. import artifact_store
 from . import build_state, page_flow
@@ -17,58 +17,44 @@ def access(tid, path):
         return {'name': name, 'sha256': page_flow.file_hash(sources / name)}
 
 
-def record_read(tid, session, source):
-    if not session or not source:
-        return
-    with artifact_store.write_lock():
-        value = build_state.read(tid)
-        record_read_value(value, session, source)
-        build_state.save(tid, value)
-
-
-def record_read_value(value, session, source):
-    if not session or not source:
-        return
-    reads = value.setdefault('source_reads', {}).setdefault(session, {})
-    old = reads.get(source['name'])
-    if old is not None and old != source['sha256']:
-        raise ValueError('制作期间已读取参考来源发生变化，请重新核对')
-    reads[source['name']] = source['sha256']
-
-
-def inherit(value, session, parent, seed):
-    reads = value.setdefault('source_reads', {})
-    if seed and session in reads:
-        return
-    merged = dict(reads.get(session, {}))
-    for name, sha in reads.get(parent, {}).items():
-        if name in merged and merged[name] != sha:
-            raise ValueError('派发上下文包含不同参考来源版本，请重新核对')
-        merged[name] = sha
-    reads[session] = merged
-
-
 def current(tid, names):
     sources = artifact_store.sources_dir(tid)
     return {name: page_flow.file_hash(sources / name) if (sources / name).is_file() else None for name in names}
 
 
-def attach(tid, value, path, session, replace):
+def capture(tid, names):
+    result = []
+    for name in dict.fromkeys(names):
+        if not name or name in ('.', '..') or '/' in name or '\\' in name:
+            raise ValueError('采用来源须使用sources内的原文件名，不带路径')
+        source = access(tid, artifact_store.sources_dir(tid) / name)
+        if source is None:
+            raise ValueError('采用来源不存在或不属于当前项目：' + name)
+        result.append(source)
+    return result
+
+
+def record_use(tid, value, path, sources, replace=False):
     dependencies = value.setdefault('source_dependencies', {})
-    old = {} if replace else dependencies.get(path, {})
-    merged = dict(old)
-    for name, sha in value.get('source_reads', {}).get(session, {}).items():
+    merged = {} if replace else dict(dependencies.get(path, {}))
+    for source in sources:
+        name, sha = source['name'], source['sha256']
         if name in merged and merged[name] != sha:
             raise ValueError('局部修订仍保留旧参考来源，请完整重建本章后重新校验')
         merged[name] = sha
-    if current(tid, merged) != merged:
-        raise ValueError('制作期间已采用参考来源发生变化，请重新核对')
     if merged:
         dependencies[path] = merged
     else:
         dependencies.pop(path, None)
+    validate(tid, value, path)
 
 
-def basis(tid, paths):
-    dependencies = build_state.read(tid).get('source_dependencies', {})
+def validate(tid, value, path):
+    used = value.get('source_dependencies', {}).get(path, {})
+    if current(tid, used) != used:
+        raise ValueError('制作期间已采用参考来源发生变化，请重新核对')
+
+
+def basis(tid, paths, stored=None):
+    dependencies = (build_state.read(tid) if stored is None else stored).get('source_dependencies', {})
     return {path: current(tid, dependencies[path]) for path in paths if path in dependencies}

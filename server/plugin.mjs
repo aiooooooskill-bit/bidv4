@@ -75,17 +75,16 @@ export async function apply(ctx){
    }
    if((match=path.match(/^\/tasks\/([^/]+)$/))&&method==='DELETE'){
     const parent=match[1];runtime.admit(parent,'项目正在提交');const acquired=[];
-    try{await runtime.idleState(parent);const {lots}=await business(scope.ctx,'lots_list',{task_id:parent});for(const lot of lots){const child=lot.task.id;runtime.admit(child,'标项正在提交');acquired.push(child);await runtime.idleState(child)}send(res,await business(scope.ctx,'archive_project',{task_id:parent}))}
+    try{await runtime.archiveIdle(parent);const {lots}=await business(scope.ctx,'lots_list',{task_id:parent});for(const lot of lots){const child=lot.task.id;runtime.admit(child,'标项正在提交');acquired.push(child);await runtime.archiveIdle(child)}send(res,await business(scope.ctx,'archive_project',{task_id:parent}))}
     finally{for(const child of acquired)runtime.release(child);runtime.release(parent)}return;
    }
    if((match=path.match(/^\/tasks\/([^/]+)$/))&&method==='PATCH'){const tid=match[1];runtime.admit(tid,'当前项目正在提交');try{await runtime.idleState(tid);send(res,await business(scope.ctx,'route',{method,path,body}))}finally{runtime.release(tid)}return}
-   if((match=path.match(/^\/page-flow\/([^/]+)(?:\/(action|discover|sources|checks|export|stop|answer|workflow|workflow-plan|accept-section|review-input))?$/))){
+   if((match=path.match(/^\/page-flow\/([^/]+)(?:\/(action|sources|checks|export|stop|answer|workflow|workflow-plan|accept-section|review-input))?$/))){
     const [,tid,operation]=match;
     if(operation==='workflow-plan'&&method==='GET'){send(res,await runtime.workflows.plan(tid));return}
     if(!operation&&method==='GET'){send(res,await runtime.state(tid));return}
     if(operation==='workflow'&&method==='POST'){send(res,await runtime.workflows.start(tid,{input_versions:body.input_versions,resume:body.resume,analysis_only:body.analysis_only,include_review:body.include_review,page_target:body.page_target,numbering:body.numbering}),202);return}
     if(operation==='workflow'&&method==='DELETE'){send(res,await runtime.workflows.stop(tid,{workflow_id:body.workflow_id}));return}
-    if(operation==='discover'&&method==='POST'){send(res,await runtime.discover(tid),202);return}
     if(operation==='action'&&method==='POST'){send(res,await runtime.action(tid,body),202);return}
     if(operation==='review-input'&&method==='PUT'){send(res,await runtime.saveReviewInput(tid,body));return}
     if(operation==='sources'&&method==='PUT'){send(res,await runtime.saveSources(tid,body));return}

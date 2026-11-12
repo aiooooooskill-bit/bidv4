@@ -119,7 +119,7 @@ def set_sources(tid, main_file, supplements):
     write_atomic(artifact_store.work_dir(tid) / 'parse/sources.json', json.dumps(selection, ensure_ascii=False, indent=2))
     return selection
 
-def input_versions(tid):
+def input_versions(tid, stored=None):
     root = artifact_store.work_dir(tid)
     md = {p.relative_to(root).as_posix(): file_hash(p) for folder in ('analysis', 'body') for p in (root / folder).glob('*.md')}
     analysis = {k: v for k, v in md.items() if k.startswith('analysis/')}
@@ -136,8 +136,8 @@ def input_versions(tid):
     from .asset_usage import basis as asset_basis
     from .source_usage import basis as reference_basis
     paths = ['guide','promises',*[s['path'] for s in build_state.sections(tid)]]
-    planning = {**shared, 'assets':asset_basis(tid,['guide']), 'references':reference_basis(tid,['guide']), 'directory': {k: v for k, v in content.items() if k != 'numbering'} if content else None}
-    body_input = {**shared, 'assets':asset_basis(tid,paths), 'references':reference_basis(tid,paths), 'guide': md.get('body/写作指引.md'), 'promises': md.get('body/关键事实与承诺.md')}
+    planning = {**shared, 'assets':asset_basis(tid,['guide'],stored), 'references':reference_basis(tid,['guide'],stored), 'directory': {k: v for k, v in content.items() if k != 'numbering'} if content else None}
+    body_input = {**shared, 'assets':asset_basis(tid,paths,stored), 'references':reference_basis(tid,paths,stored), 'guide': md.get('body/写作指引.md'), 'promises': md.get('body/关键事实与承诺.md')}
     bodies = {p.relative_to(root).as_posix(): file_hash(p) for p in (root / 'body').rglob('*.docx')}
     from .review import basis
-    return {'review': basis(tid), 'discover': digest(source_input), 'analyse': digest({**source_input, 'lot': scope, 'participation': selection(tid) if not lot else None}), 'outline': digest({**source_input, 'analysis': analysis}), 'guide': digest(planning), 'promises': digest({**planning, 'assets':asset_basis(tid,['guide','promises']), 'references':reference_basis(tid,['guide','promises']), 'guide': md.get('body/写作指引.md')}), 'body': digest(body_input), 'revise': digest({**body_input, 'body_files': bodies}), 'build': digest({**body_input, 'body_files': bodies})}
+    return {'review': basis(tid), 'discover': digest(source_input), 'analyse': digest({**source_input, 'lot': scope, 'participation': selection(tid) if not lot else None}), 'outline': digest({**source_input, 'analysis': analysis}), 'guide': digest(planning), 'promises': digest({**planning, 'assets':asset_basis(tid,['guide','promises'],stored), 'references':reference_basis(tid,['guide','promises'],stored), 'guide': md.get('body/写作指引.md')}), 'body': digest(body_input), 'revise': digest({**body_input, 'body_files': bodies}), 'build': digest({**body_input, 'body_files': bodies})}

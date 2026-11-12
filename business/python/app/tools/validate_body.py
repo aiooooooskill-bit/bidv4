@@ -1,13 +1,8 @@
-"""正文校验：指引非空、单节 DOCX 和全局节间重复提示。
-
-指引按自由 Markdown 组织，不解析固定表格，也不判断业务内容。DOCX 校验
-检查正文、占位、排版残留及素材使用提示；全局检查提示疑似重复，不做承诺语义比对。
-"""
+"""逐章选材、实际采用完整性、单节 DOCX 和全局节间重复检查。"""
 from __future__ import annotations
 import re
 from pathlib import Path
 from ..work_paths import normalize_work_path, resolve_work_path
-from docx import Document
 from docx.oxml.ns import qn
 from .. import db, runctx
 from ..artifact_store import work_dir
@@ -16,17 +11,12 @@ from . import body_contract
 from .check_residue import re_split_name, scan_residue
 from .docx_ops import material_usage, _accepted_text, _heading_style_ids, section_comments_labeled, section_lines_labeled, section_text_lines
 from ..markdown import markdown_text
-_BLOCK_ID_RE = re.compile('blk_[0-9a-f]{12}')
 _PLACEHOLDER_MARKS = body_contract.PLACEHOLDER_MARKS
 _OVERLAP_HINT = 0.1
 _DUP_RATIO = 0.5
 _SHINGLE = 10
-_TOOL_NAME_RE = re.compile('\\b(?:docx_\\w+|check_name_residue|parse_document|search_\\w+|read_artifact|publish_artifact|assemble_tender|list_templates)\\b')
-_NOTE_ANAPHORA_RE = re.compile('【缺[：:]\\s*(?:上述|以上|前述|前面|前面所|以上所)')
 _MD_HEADING_RE = re.compile('^\\s{0,3}#{1,6}\\s')
 _MD_TABLE_ROW_RE = re.compile('^\\|.*\\|\\s*$')
-_FIGURE_KINDS = ('表', '分层', '辐射', '甘特', '原型', '流程')
-_FIGURE_ITEM_RE = re.compile('^(表|分层|辐射|甘特|原型|流程)\\s*[:：]\\s*(\\S.*)$')
 
 def _normalize(text: str) -> str:
     """以成熟解析器取 Markdown 语义文本，再消除空白及 DOCX 拼格分隔符。
@@ -101,9 +91,8 @@ def _residue_names(block_ids: list[str]) -> list[str]:
     return names
 
 def _validate_guide(content_text: str, task_id: str) -> tuple[list[str], list[str], list[str]]:
-    if not content_text.strip():
-        return (['写作指引为空'], [], [])
-    return ([], [], ['已检查文件非空；业务内容未由程序判定'])
+    from ..services.build_state import guide_reference_issues
+    return (guide_reference_issues(task_id, content_text), [], ['已核对逐章覆盖、用途、材料、完整范围及年度；业务适用性仍须结合原文判断'])
 
 
 def _validate_section(lines: list[str], block_ids: list[str] | None, labels: list[str] | None=None) -> tuple[list[str], list[str], list[str]]:
@@ -148,10 +137,6 @@ def _validate_section(lines: list[str], block_ids: list[str] | None, labels: lis
             warnings.append(f"素材块「{b.get('title') or bid}」重叠率 {ratio:.0%}——未实质使用素材（素材修订=先把选用的区间贴进底稿再改写适配，不是看着参考另写一篇；只注入了块内区间时 block_ids 写 blk_…:L起-L止 按区间算）")
     return (issues, warnings, notes)
 
-def _figure_plan_reconcile(doc, p: Path, body_root: Path) -> list[str]:
-    return []
-
-
 def _section_dup_warnings(body_dir: Path, sections: list[Path], finals: list[str]) -> list[str]:
     """节间两两查重：同一素材块进多节、或一节原文照搬另一节（2026-09-08 实测：
     同一 625 段素材块全文进了「总体建设方案」与「系统集成方案」两节）。
@@ -182,6 +167,7 @@ def body_global_checks(body_dir: Path, files: list[Path] | None = None, check_pr
     不在此判。
     """
     sections = files if files is not None else [q for q in sorted(body_dir.rglob('*.docx')) if not (q.parent == body_dir and q.name.startswith(body_contract.VOLUME_PREFIX))]
+    sections = [q for q in sections if not body_contract.is_pricing(q.stem)]
     if not sections:
         return {'summary': '[校验通过] body 全局：暂无正文节——跳过承诺比对', 'warnings': [], 'notes': []}
 
@@ -221,12 +207,25 @@ def body_global_checks(body_dir: Path, files: list[Path] | None = None, check_pr
 
 def _validate_body_global(body_dir: Path) -> str:
     result = body_global_checks(body_dir)
-    return '\n'.join([result['summary'], *[f'⚠️ {m}' for m in result['warnings']]])
+    from ..services import build_state
+    ctx = runctx.current_run()
+    errors = []
+    for section in build_state.sections(ctx.task_id):
+        path = work_dir(ctx.task_id) / section['path']
+        if not path.is_relative_to(body_dir):
+            continue
+        if not path.is_file():
+            errors.append(section['path'] + ' 尚未产出')
+            continue
+        issues, _, _ = validate_docx_file(path, section_title=section['display_title'], task_id=ctx.task_id, section_path=section['path'])
+        errors.extend(section['path'] + '：' + issue for issue in issues)
+    head = f'[校验未通过] body 全局：逐章实际采用共 {len(errors)} 处问题' if errors else result['summary']
+    return '\n'.join([head, *errors, *[f'⚠️ {m}' for m in result['warnings']]])
 
 def validate_body(section: str, block_ids: list[str] | None=None) -> str:
-    """机器校验正文产物：指引非空、单节正文、body 全局节间查重。
+    """机器校验正文产物：逐章选材计划、实际原件/整章完整性及节间查重。
 
-    指引写入后自动检查非空并记录依据；失败时可传 section="body/写作指引.md" 重试。写完一节
+    指引写入后检查目录覆盖、材料、范围及年度；失败时可传 section="body/写作指引.md" 重试。写完一节
     正文后传该节路径与使用计划选用的素材块 id
     （docx 节按接受全部修订后的终稿视角校验，docx_comment_add 落的待办批注清点进
     收尾点名、内联占位判不过；定位段落为 P 段号、表格行为 T 行号）；
@@ -258,7 +257,7 @@ def validate_body(section: str, block_ids: list[str] | None=None) -> str:
         if p.suffix == '.docx':
             from ..services.build_state import sections as directory_sections
             current = next((item for item in directory_sections(task_id) if item['path'] == raw), None)
-            issues, warnings, notes = validate_docx_file(p, block_ids, wroot / 'body', current['display_title'] if current else None)
+            issues, warnings, notes = validate_docx_file(p, block_ids, current['display_title'] if current else None, task_id=task_id, section_path=raw)
         elif (guide := wroot / 'body' / body_contract.GUIDE_NAME).is_file() and p.samefile(guide):
             content_text = p.read_text(encoding='utf-8', errors='replace')
             issues, warnings, notes = _validate_guide(content_text, task_id)
@@ -279,15 +278,31 @@ def validate_body(section: str, block_ids: list[str] | None=None) -> str:
         return f'[校验失败] {type(e).__name__}: {e}'
 
 
-def validate_docx_file(p: Path, block_ids: list[str] | None = None, body_root: Path | None = None, section_title: str | None = None):
+def validate_docx_file(p: Path, block_ids: list[str] | None = None, section_title: str | None = None, *, task_id=None, section_path=None):
     """Original DOCX terminal-view checks, also available for an external review input."""
     from ..parse.docx_text import load_text_document
     doc, _ = load_text_document(p)
     labeled = section_lines_labeled(doc)
-    effective_blocks = list(dict.fromkeys(material_usage(doc) + (block_ids or [])))
+    adoption, planned_blocks, missing_only = [], [], False
+    if task_id:
+        from ..services import writing_plan
+        rows = writing_plan.for_section(task_id, section_path)
+        adoption = writing_plan.adoption_issues(task_id, section_path, doc, p)
+        planned_blocks = [row['材料'] + ':' + ','.join(f'L{lo}-L{hi}' for lo, hi in materials_lib.chapter_ranges(db.mt_get_block(row['材料']), row['采用范围']))
+                          for row in rows if row['材料'].startswith('blk_') and row['采用范围'] != '整件']
+        missing_only = all(row['材料'] == '—' and row['缺口'] != '—' for row in rows)
+    if body_contract.is_pricing(section_title or p.stem):
+        notes = [f'{loc}〔批注〕：{text}' for loc, text in section_comments_labeled(doc)]
+        has_original = (doc.tables or list(doc.element.iter(qn('w:drawing'), '{urn:schemas-microsoft-com:vml}imagedata'))
+                        or any(text.strip() and text.strip() not in {p.stem, section_title} for _, text in labeled))
+        issues = [] if has_original else ['报价章节尚未保留原文格式；请注入原文，不填写报价内容']
+        if not notes:
+            issues.append('报价原文须有 Word 批注，请用户后续自行补充；不发起补充提问')
+        return adoption + issues, ['报价字段不进行内容或完整性验收，不因未填写金额、税率、发票等阻断制作；保留原文及批注。'], notes
+    effective_blocks = list(dict.fromkeys(material_usage(doc) + planned_blocks + (block_ids or [])))
     issues, warnings, notes = _validate_section([t for _, t in labeled], effective_blocks, labels=[lbl for lbl, _ in labeled])
     if (labeled and not any(t.strip() and t.strip() not in {p.stem, section_title} for _, t in labeled)
-            and not doc.tables and not list(doc.element.iter(qn('w:drawing')))):
+            and not doc.tables and not list(doc.element.iter(qn('w:drawing'))) and not missing_only):
         issues.append('正文仅有节标题，不能代替声明/函件全文；按本节原格式补齐正文，未知字段保留批注')
     # Joined native cell text contains synthetic pipes. Inspect actual cell
     # paragraphs when detecting literal Markdown tables instead.
@@ -295,8 +310,6 @@ def validate_docx_file(p: Path, block_ids: list[str] | None = None, body_root: P
         for ri, row in enumerate(table.rows, 1):
             if any(_MD_TABLE_ROW_RE.match(_accepted_text(p._p).strip()) for cell in row.cells for p in cell.paragraphs):
                 issues.append(f'T{ti}R{ri}：单元格含竖线拼的 markdown 表格残字——请改为原生 Word 表格，不在单元格中填写 Markdown 表格文本')
-    if body_root is not None:
-        warnings.extend(_figure_plan_reconcile(doc, p, body_root))
     notes.extend((f"{loc}〔批注〕：{t[:50]}{('…' if len(t) > 50 else '')}" for loc, t in section_comments_labeled(doc)))
     outline_paras = [str(i) for i, para in enumerate(doc.paragraphs, 1) if (ppr := para._p.find(qn('w:pPr'))) is not None and ppr.find(qn('w:outlineLvl')) is not None]
     if outline_paras:
@@ -323,4 +336,4 @@ def validate_docx_file(p: Path, block_ids: list[str] | None = None, body_root: P
     if numbered_paras:
         shown = '、'.join((f'P{x}' for x in numbered_paras[:6])) + ('…' if len(numbered_paras) > 6 else '')
         notes.append(f'〔自动编号〕{len(numbered_paras)} 个标题段带自动编号（{shown}）——素材拷入残留，整本会渲染素材内部层级号（合册会自动剥除）；无需处理，继续写作即可')
-    return issues, warnings, notes
+    return adoption + issues, warnings, notes

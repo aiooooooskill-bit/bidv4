@@ -8,7 +8,7 @@
 - search_references（问写法/拷贝底稿）：查**写作素材库**（用户在目录树手工勾选
   建的块：内容+用户备注都进检索——备注是用户亲手写的语义索引）。命中带块
   信息+多区间行号+拷贝修订指引；骨架=命中文件的块清单（用户自建的能力清单）。
-  块=拷贝授权范围非注入原子：注入粒度（整块/块内区间）由写手按节挑选。
+  块限定可采用范围；技术内容采用源一级/二级完整章节，不任意摘段。
 
 共同契约：统一命中头 + 稳定引用键 + 末尾 [evidence] JSON 行（含 role）。
 工具失败返回 "[检索失败]" 文案不抛异常打崩 run。
@@ -192,25 +192,27 @@ def search_company_assets(query: str, doc_type: str | None=None) -> str:
             order = {'fact-verified': 0, 'fact-candidate': 1}.get(role, 2)
             ranked.append((order, h, item, role))
         ranked.sort(key=lambda x: x[0])
-        facts = [hit for hit in ranked if hit[3]!='raw-locator']
-        locators = [hit for hit in ranked if hit[3]=='raw-locator']
-        # Neither factual excerpts nor raw-file locations may crowd out the other.
-        locator_count = min(len(locators), max(4, 8-len(facts)))
-        hits_out = facts[:8-locator_count] + locators[:locator_count]
+        # 一个文件只占一个候选位置，不能用同一报告的多个片段挤掉其他年度。
+        by_item = {}
+        for hit in ranked:
+            by_item.setdefault(hit[2]['id'], hit)
+        hits_out = list(by_item.values())[:8]
         if not hits_out:
             return _no_company_hit(query,cid,doc_type,items)
-        out = [f'[公司资料命中 {len(hits_out)} 条]（检索词：{query}）']
+        from ..services.writing_plan import asset_period
+        out = [f'[公司资料命中 {len(hits_out)} 份]（检索词：{query}）',
+               '逐章选材须把原始 item_id 写进指引；多个年度逐年选完整原件，比较列不算另一年报告。'
+               '每份只展示一个定位摘要，不能据摘要推断整份材料适用。']
         ev = []
         for _, h, item, role in hits_out:
+            out.append(f'  item_id={item["id"]}；年度元信息={asset_period(item) or "未登记"}')
             if role=='raw-locator':
                 state=availability(item)
                 issue = ('；'+('历史机器处理记录（人工内容已可用）：' if state['source']=='human' else '机器处理失败：')+item['error']) if item.get('error') else ''
                 key=f"kb:{item['id']}:identity"
                 out.append(f"- {item['file_name']}［原件定位｜{state['label']}］{issue}\n  仅名称/类型命中，不是事实证据；用 read_company_asset({item['id']}) 读取可用内容并核对原件。引用键：{key}"+_kb_original_hint(item['file_name']))
-                ev.append({'key':key,'file':item['file_name'],'hash':item['file_hash'],'role':role,'type':item.get('doc_type'),'review':item['review_status'],'usable':state['usable']})
+                ev.append({'key':key,'item_id':item['id'],'file':item['file_name'],'hash':item['file_hash'],'role':role,'type':item.get('doc_type'),'review':item['review_status'],'usable':state['usable']})
                 continue
-            from ..services.asset_usage import record_read
-            record_read(ctx.task_id,ctx.conversation_id,item)
             review = '人工已核对' if item['review_status']=='confirmed' else '已有内容·AI整理失败' if item['extract_status']=='failed' else 'AI整理' if item['review_status']=='processed' else '原文已识别·待AI整理'
             header = hit_header(item, h, role, review_note=review.strip('（）') or '', freshness=_fresh(item))
             sp = h.get('section_path')
@@ -226,7 +228,7 @@ def search_company_assets(query: str, doc_type: str | None=None) -> str:
                 key = f"kb:{item['id']}:L{h.get('line_start')}"
             linked = _linked_evidence(item, items) if role == 'fact-candidate' else ''
             out.append(f"- {item['file_name']}［{header}］{ai_note}{linked}{section}{_loc(h)}\n  摘录：{_excerpt(item, h.get('line_start'), h.get('line_end'), section_path=h.get('section_path'))}\n  引用键：{key}" + _kb_original_hint(item['file_name']))
-            ev.append({'key': key, 'file': item['file_name'], 'hash': item['file_hash'], 'role': role, 'type': item.get('doc_type'), 'lines': [h.get('line_start'), h.get('line_end')], 'page': h.get('page_start'), 'review': item['review_status'], 'freshness': _fresh(item)})
+            ev.append({'key': key, 'item_id': item['id'], 'file': item['file_name'], 'hash': item['file_hash'], 'role': role, 'type': item.get('doc_type'), 'lines': [h.get('line_start'), h.get('line_end')], 'page': h.get('page_start'), 'review': item['review_status'], 'freshness': _fresh(item)})
         out.append('精读指引：用 read_company_asset(item_id) 读取当前核对字段、出处及核对全文；当前公司事实以人工核对值为准。原件识别文字用于对照。')
         out.append(_evidence_line(ev))
         return '\n'.join(out)
@@ -258,20 +260,16 @@ def search_references(query: str) -> str:
     （用户从历史标书/范文/产品文档中手工挑选的章节素材块，带用户备注——备注常含
     适用场景提示，是最可靠的挑选依据）。
 
-    用途：写正文节时优先取素材块做**拷贝修订底稿**（整块或只取本节需要的章节
-    区间，注入后修订适配本项目）；不确定怎么组织/措辞时当纯写法参考。**块是
-    拷贝授权范围、不是注入原子**——同一主题知识库也有命中时，以素材块做底稿，
-    知识库只补证书原图/时效核对/块未覆盖的事实，同一内容区间不得进两节。素材
-    带历史项目语境——数字、工期、人数、承诺须按本次招标重新核对，禁止直接沿用。
+    用途：制作技术内容前先检索并选适用底稿，至少复制源二级完整章节，包含所有下级图表；
+    所选完整章须在用户勾选范围内，不能只取命中段。PDF 采用整件全页图片。
+    历史数字、工期、人数、SLA 与能力须核对，不自动成为本项目事实；无适用材料则批注缺口。
     Args:
         query: 检索词（如「运维服务方案」「表单设计器」「培训计划」——也会命中用户备注）
 
     Returns:
         素材块命中（标题+备注+来源文件+多区间行号+真实字数；含图片段的块标「含图 N 处」）与
         精读指引；命中文件附全部块清单（该来源文件的能力全景）。复用素材时可按需调用 check_name_residue，结合当前完整 Markdown 提供 current_names；匹配仅作提示，不是完成门槛。
-        写正文节时 docx 原件的块必须 docx_material_inject 按块 id 保真注入（元素级拷贝，
-        可传 lines 只注入本节需要的行号区间；图片只有注入能带进正文——自写即丢），
-        纯文本参考才自行改写。
+        DOCX 用 docx_material_inject 按完整章范围注入再做必要适配，PDF 整件引用；无可用整章时不能另写替代。
     """
     try:
         hits = _dedupe(_search_all(query, limit=24,domain='mt'))
@@ -280,9 +278,15 @@ def search_references(query: str) -> str:
             n_files = len(db.mt_list_files())
             return '[写作素材无命中] 换更通用的关键词再试（也会命中素材备注）；' + (f'素材库现有 {n_files} 份文件 {db.mt_count_blocks()} 个块。' if n_files else '素材库还是空的——提示用户在「写作素材库」上传历史标书/范文并勾选章节。')
         files = {f['id']: f for f in db.mt_list_files()}
-        selected = hits[:8]
+        selected, seen_blocks = [], set()
+        for hit in hits:
+            if hit['material_id'] not in seen_blocks:
+                selected.append(hit)
+                seen_blocks.add(hit['material_id'])
+            if len(selected) == 8:
+                break
         blocks_by_id = {b['id']: b for b in db.mt_list_blocks()}
-        out = [f'[写作素材命中 {len(selected)} 条]（检索词：{query}）', '⚠ 素材块是可拷贝内容的授权范围：注入什么、注入多少由你按本节需要挑选（整块或块内章节区间，docx_material_inject 可传 lines），挑选后注入再修订；数字、工期、承诺须按本次招标重新核对，不得沿用历史值。']
+        out = [f'[写作素材命中 {len(selected)} 条]（检索词：{query}）', '至少采用源二级完整章节，范围须在块授权内；不能只摘命中段。数字、工期、人数、承诺须核对；不适用就不采用，缺料用批注，不能默认创作。']
         ev = []
         touched: list[str] = []
         for h in selected:
@@ -295,6 +299,15 @@ def search_references(query: str) -> str:
             note = f"\n  备注：{b['note']}" if b.get('note') else ''
             img = _mt_image_count(f['file_name'], b.get('ranges'))
             img_bit = f'，含图 {img} 处' if img else ''
+            try:
+                suffix = Path(f['file_name']).suffix.lower()
+                candidates = mlib.chapter_candidates(b) if suffix == '.docx' else {}
+                scope_hint = ('完整章选择=' + '；'.join(candidates) if candidates
+                              else 'PDF整件全页引用' if suffix == '.pdf'
+                              else '没有可完整采用的授权章节')
+            except ValueError as error:
+                scope_hint = '整章范围须核对：' + str(error)
+            out.append(f"  block_id={b['id']}；{scope_hint}")
             out.append(f"- 《{b['title']}》［素材块·拷贝修订候选，约 {b.get('chars') or 0:,} 字{img_bit}，区间 {_mt_ranges_str(b.get('ranges'))}］｜来源文件：{f['file_name']}{note}\n  摘录：{_mt_block_excerpt(f['file_name'], b.get('ranges'))}\n  引用键：{key}（可按需核对历史项目名称，结合上下文判断）")
             ev.append({'key': key, 'file': f['file_name'], 'role': 'writing-reference', 'material': b['id'], 'title': b['title'], 'ranges': b.get('ranges'), 'review': 'user_curated'})
         if touched:
@@ -309,7 +322,7 @@ def search_references(query: str) -> str:
                 skel_blocks.append(f"《{f['file_name']}》\n" + '\n'.join(lines))
         if skel_blocks:
             out.append('📋 该来源文件的素材块全景（用户手工挑选的能力清单；需要哪块按区间精读）：\n' + '\n'.join(skel_blocks))
-        out.append(f'精读指引：用 read 读 `{mlib.mt_parse_dir("")}/<文件名（含扩展名）>/<原文件名>.md` 的对应行号区间（挑选本节要用的章节区间）。写正文节时，docx 原件的块用 docx_material_inject 按块 id 注入再定向修订（表格/图片/格式零转写）——整块适用则不传 lines，只用块内部分章节时传 lines 行号区间（须在块勾选范围内）；非 docx 原件才按文本参考改写。选中内容含图的必须走 docx_material_inject——自行撰写无法带图，图片会全部丢失（写作工具没有放置图片的通道，图片只能随注入拷贝）。')
+        out.append(f'精读指引：用 read 局部读取 `{mlib.mt_parse_dir("")}/<文件名（含扩展名）>/<原文件名>.md` 及实际标题范围。选至少源二级完整章节，将原始blk_ID及L起-L止写入对应章节指引；用docx_material_inject完整注入所有下级图表，PDF整件全页引用，不自行另写。')
         out.append(_evidence_line(ev))
         return '\n'.join(out)
     except ValueError as e:

@@ -33,12 +33,12 @@ docx 翻译成文本世界（读视图/编号寻址），写入全由程序机�
 - docx_assemble_volume：整本合册——按投标目录树序把各节 docx 合并成每册
   一个整本文件（容器节点发章标题——按树序自动编号（第X章/1.1，格式取目录
   产物 numbering 字段）、一级章前分页、页脚页码；模板填充类叶子
-  产出节文件即按树序并入、未产出按附件对待不占整本位；「目录」节点机械
-  生成目录页（Word 目录域+缓存清单，2026-09-14 批）且目录前前置页不占章号、
+  产出节文件即按树序并入、未产出按附件对待不占整本位；每册先封面、再原生
+  目录，正文从目录结束后另起页，封面和目录不占章号；
   空容器章标题抑制；**整本=交付态**：
   并入时按「接受全部修订」压平（节文件保留修订供审阅，改内容回节级改再
   重合册）、拷入的树外标题段摘出大纲层级（导航窗格只剩章节骨架）、
-  手写目录页与实收章节机械对账不符点名；整本是派生产物，内容真值在节文件，
+  整本是派生产物，内容真值在节文件，
   重新合册覆盖）
 
 寻址纪律：段落序号以 docx_section_read 视图为准（body 直属段落，不含表格内
@@ -83,7 +83,7 @@ from ..artifact_store import RESTORE_KEEP, sources_dir, work_dir
 from ..work_paths import normalize_work_path, resolve_work_path, relative_work_path, is_within
 from ..config import workspace_dir
 from ..knowledge import materials_lib
-from ..parse import convert as parse_convert
+from ..parse import convert as parse_convert, sha256_file
 from ..parse import pdfium_kit
 from ..parse.pdf import render_page_png
 from . import body_contract
@@ -145,19 +145,22 @@ _MATERIAL_VAR = 'bidv4.materials'
 _ORIGINAL_VAR_PREFIX = 'bidv4.original.'
 
 def material_usage(doc) -> list[str]:
+    return list(material_receipts(doc))
+
+def material_receipts(doc) -> dict:
     nodes = doc.settings.element.findall(qn('w:docVars'))
     values = [v.get(qn('w:val')) for n in nodes for v in n.findall(qn('w:docVar'))
               if v.get(qn('w:name')) == _MATERIAL_VAR]
     if not values:
-        return []
+        return {}
     if len(values) != 1:
         raise ValueError('素材使用记录重复，不能跳过校验')
     value = json.loads(values[0])
-    if not isinstance(value, list) or any(not isinstance(v, str) or not v.strip() for v in value):
-        raise ValueError('素材使用记录损坏，不能跳过校验')
+    if not isinstance(value, dict) or any(not isinstance(v, dict) for v in value.values()):
+        raise ValueError('素材采用记录缺少完整性信息，请按当前指引重新注入，不猜补旧记录')
     return value
 
-def _set_material_usage(doc, refs: list[str]) -> None:
+def _set_document_variable(doc, name: str, value) -> None:
     settings = doc.settings.element
     variables = settings.find(qn('w:docVars'))
     if variables is None:
@@ -169,12 +172,103 @@ def _set_material_usage(doc, refs: list[str]) -> None:
             'w:readModeInkLockDown', 'w:smartTagType', 'w:shapeDefaults',
             'w:doNotEmbedSmartTags', 'w:decimalSymbol', 'w:listSeparator')
     for v in list(variables):
-        if v.get(qn('w:name')) == _MATERIAL_VAR:
+        if v.get(qn('w:name')) == name:
             variables.remove(v)
     variable = OxmlElement('w:docVar')
-    variable.set(qn('w:name'), _MATERIAL_VAR)
-    variable.set(qn('w:val'), json.dumps(list(dict.fromkeys(refs)), ensure_ascii=False))
+    variable.set(qn('w:name'), name)
+    variable.set(qn('w:val'), json.dumps(value, ensure_ascii=False))
     variables.append(variable)
+
+def _set_material_usage(doc, receipts: dict) -> None:
+    _set_document_variable(doc, _MATERIAL_VAR, receipts)
+
+def original_usage(doc) -> dict:
+    result = {}
+    for node in doc.settings.element.findall('./' + qn('w:docVars') + '/' + qn('w:docVar')):
+        name = node.get(qn('w:name')) or ''
+        if name.startswith(_ORIGINAL_VAR_PREFIX):
+            key = name[len(_ORIGINAL_VAR_PREFIX):]
+            value = json.loads(node.get(qn('w:val')) or '')
+            if key in result or not isinstance(value, dict) or not value.get('sha256'):
+                raise ValueError('原件采用记录缺少完整性信息，请按当前指引重新插入')
+            result[key] = value
+    return result
+
+def content_receipt(doc, elements, *, exact_text=False, path=None):
+    """记录实际嵌入元素及有序图片摘要，不保存原文或另建账本。"""
+    import posixpath
+    from zipfile import ZipFile
+    roots = []
+    for element in elements:
+        copy = deepcopy(element)
+        if _accept_revisions_inplace(copy):
+            roots.append(copy)
+    paragraphs = [p for root in roots for p in root.iter(qn('w:p'))]
+    tables = sum(1 for root in roots for _ in root.iter(qn('w:tbl')))
+    rids = [node.get(qn('r:embed')) if node.tag == qn('a:blip') else node.get(qn('r:id'))
+            for root in roots for node in root.iter()
+            if node.tag in (qn('a:blip'), '{urn:schemas-microsoft-com:vml}imagedata')]
+    if any(not rid for rid in rids):
+        raise ValueError('采用内容有外链图片，须嵌入实际图片后再校验')
+    images = []
+    if path:
+        with ZipFile(path) as archive:
+            member = str(doc.part.partname).lstrip('/')
+            rels = posixpath.join(posixpath.dirname(member), '_rels', posixpath.basename(member) + '.rels')
+            targets = {r.get('Id'): posixpath.normpath(r.get('Target').lstrip('/') if r.get('Target').startswith('/') else
+                       posixpath.join(posixpath.dirname(member), r.get('Target')))
+                       for r in etree.fromstring(archive.read(rels)) if r.get('TargetMode') != 'External'}
+            for rid in rids:
+                if rid not in targets:
+                    raise ValueError('正文图片关系不存在或使用了外链')
+                with archive.open(targets[rid]) as stream:
+                    images.append(hashlib.file_digest(stream, 'sha256').hexdigest())
+    else:
+        images = [hashlib.sha256(doc.part.related_parts[rid].blob).hexdigest() for rid in rids]
+    text = [hashlib.sha256(re.sub(r'\s+', '', _accepted_text(p)).encode()).hexdigest()
+            for p in paragraphs if _accepted_text(p).strip()] if exact_text else []
+    return {'paragraphs': len(paragraphs), 'tables': tables, 'images': images, 'text': text,
+            'paragraph_ids': [p.get(qn('w14:paraId')) for p in paragraphs if p.get(qn('w14:paraId'))],
+            'nonempty_ids': [p.get(qn('w14:paraId')) for p in paragraphs if p.get(qn('w14:paraId')) and _accepted_text(p).strip()]}
+
+def adoption_receipt(doc, elements, *, exact_text=False):
+    """用Word原生段落标识核对完整采用范围；仍保存在既有DOCX采用记录中。"""
+    used = {p.get(qn('w14:paraId')) for p in doc.element.body.iter(qn('w:p'))}
+    for element in elements:
+        for paragraph in element.iter(qn('w:p')):
+            value = uuid.uuid4().hex[:8].upper()
+            while value in used:
+                value = uuid.uuid4().hex[:8].upper()
+            used.add(value)
+            paragraph.set(qn('w14:paraId'), value)
+    return content_receipt(doc, elements, exact_text=exact_text)
+
+def receipt_issues(actual, receipts):
+    """结构数量及原件文字/页图的顺序核对；语义适用性仍由选材负责。"""
+    from collections import Counter
+    def subsequence(expected, found):
+        iterator = iter(found)
+        return all(any(value == candidate for candidate in iterator) for value in expected)
+    issues = []
+    for key in ('paragraphs', 'tables'):
+        if actual[key] < sum(receipt[key] for receipt in receipts):
+            issues.append(f'采用内容的{key}数量不足，可能在修订或合册中丢失')
+    needed = Counter(image for receipt in receipts for image in receipt['images'])
+    if needed - Counter(actual['images']):
+        issues.append('采用原件/整章的图片或 PDF 页图缺失，不能只保留采用记录')
+    for receipt in receipts:
+        if 'paragraph_ids' not in receipt:
+            issues.append('采用记录缺少完整段落范围，请按当前指引重新注入，不能仅凭总段数判完整')
+            continue
+        if not subsequence(receipt['paragraph_ids'], actual['paragraph_ids']):
+            issues.append('采用范围内的段落或表格内容被删除、移动，不能以其他段落抵数')
+        if not set(receipt['nonempty_ids']) <= set(actual['nonempty_ids']):
+            issues.append('采用范围内的原有正文或表格单元格被清空')
+        if not subsequence(receipt['images'], actual['images']):
+            issues.append('采用原件/整章的图片页序不完整或已改变')
+        if not subsequence(receipt.get('text', []), actual['text']):
+            issues.append('证明原件的正文不完整或已被改写，应保留原件全文')
+    return list(dict.fromkeys(issues))
 
 def _atomic_save(doc, path: Path) -> None:
     """docx 落盘原子替换：uuid 后缀 tmp + os.replace，异常清理残件。"""
@@ -195,7 +289,9 @@ def _source_element_lines(src_path: Path) -> list:
     if hit is not None:
         return hit
     res = parse_convert(src_path)
-    lines = list(res.info.get('element_lines') or [])
+    from ..document import compact_source, remap_elements
+    _, positions = compact_source(res.md)
+    lines = remap_elements(res.info.get('element_lines') or [], positions)
     if len(_ELEMENT_LINES_CACHE) >= _ELEMENT_LINES_CACHE_MAX:
         _ELEMENT_LINES_CACHE.pop(next(iter(_ELEMENT_LINES_CACHE)))
     _ELEMENT_LINES_CACHE[key] = lines
@@ -557,21 +653,7 @@ def _restyle_subhead_levels(out: Document, elements, src_doc: Document, heading_
             ps.set(qn('w:val'), tid)
             moved += 1
     return moved
-_TOC_TAIL_PAGE = re.compile('[.·．…]{2,}\\s*\\d+\\s*$')
-_TOC_NUMBER_PREFIXES = ('^第[一二三四五六七八九十百\\d]+章\\s*', '^[一二三四五六七八九十]+、', '^（[一二三四五六七八九十]+）', '^\\d{1,2}(?:\\.\\d+)*\\s*')
 
-def _toc_normalize(text: str) -> str:
-    """目录页条目/章节标题的比对键：剥编号前缀（与 _SELF_NUMBERED 同形态）与
-    点线页码尾巴、NFKC 归一（全半角/大小写）、去空白——条目写法差异不误报。"""
-    s = _TOC_TAIL_PAGE.sub('', text.strip())
-    for pat in _TOC_NUMBER_PREFIXES:
-        s = re.sub(pat, '', s)
-    return re.sub('\\s+', '', unicodedata.normalize('NFKC', s)).lower()
-
-def _toc_match(key: str, keys: list[str]) -> bool:
-    """目录页条目与章节标题的宽松匹配：归一键相等、或双向前缀（短方 ≥4 字，
-    容忍条目简写/带尾巴的写法差异）。"""
-    return any((key == k or (min(len(key), len(k)) >= 4 and (key.startswith(k) or k.startswith(key))) for k in keys))
 
 def _comment_texts(doc: Document) -> dict[int, str]:
     """comment id → 批注文本（无批注部件返回空——读视图/清点不因批注缺失报错）。
@@ -678,6 +760,52 @@ def _migrate_images(src_doc: Document, dst_doc: Document, element) -> int:
         embedded.set(qn('r:id'), dst_doc.part.relate_to(target, relation.reltype))
     return moved
 
+
+def complete_word_elements(src, indices):
+    """Use the same supported copy surface in preflight and actual injection."""
+    children = list(src.element.body)
+    selected = []
+    embedded = '{urn:schemas-microsoft-com:office:office}OLEObject'
+    vml_image = '{urn:schemas-microsoft-com:vml}imagedata'
+    for index in indices:
+        if index < 0 or index >= len(children):
+            raise ValueError('原件元素定位已变化，请重新核对选材范围')
+        el = children[index]
+        if el.tag == qn('w:sectPr'):
+            continue
+        if el.tag not in (qn('w:p'), qn('w:tbl')):
+            raise ValueError(f'原件第 {index + 1} 个元素含尚不支持完整复制的对象：{el.tag.split("}")[-1]}')
+        for item in el.iter():
+            for name, rid in item.attrib.items():
+                if not name.startswith(qn('r:id').split('}')[0] + '}'):
+                    continue
+                relation = src.part.rels.get(rid)
+                image = (item.tag == qn('a:blip') and name == qn('r:embed')
+                         or item.tag == vml_image and name == qn('r:id'))
+                supported = relation is not None and (
+                    (image and not relation.is_external and relation.reltype == RT.IMAGE)
+                    or (item.tag == qn('w:hyperlink') and name == qn('r:id') and relation.is_external)
+                    or (item.tag == embedded and name == qn('r:id') and not relation.is_external
+                        and not relation.target_part.rels))
+                if not supported:
+                    raise ValueError(f'原件第 {index + 1} 个元素含无法完整复制的依赖：{item.tag.split("}")[-1]} {rid}')
+        selected.append(el)
+    if not selected:
+        raise ValueError('选材范围没有可复制的段落或表格')
+    return selected
+
+
+def word_range_indices(mapping, ranges, body_count, *, chapter=False):
+    indices = set()
+    for lo, hi in ranges:
+        hits = [i for i, start, end in mapping if start <= hi and end >= lo]
+        if not hits:
+            raise ValueError(f'L{lo}-L{hi} 未映射到任何 Word 元素')
+        end = (min((i for i, start, _ in mapping if start > hi), default=body_count)
+               if chapter else max(hits) + 1)
+        indices.update(range(min(hits), end))
+    return sorted(indices)
+
 def _sig_shingles(text: str) -> set[str]:
     """强归一化（只留中文与字母数字）的 10 字 shingle 集合：重复注入探测用，
     格式符号（表格竖线/视图标签/列表前缀）不参与比对。"""
@@ -753,7 +881,6 @@ def _strip_copy_residue(el, heading_ids: set[str] | None=None) -> None:
                 parent.remove(b)
 _BASE_TEMPLATE = Path(__file__).resolve().parent.parent / 'resources' / 'tender_base_template.docx'
 _BODY_STYLE_NAME = 'Tender Body'
-_COVER_NODE_NAME = '封面'
 _TOC_NODE_NAME = '目录'
 TEMPLATE_SETTING_KEY = 'docx_template'
 BUILTIN_TEMPLATE_KEY = '__builtin__'
@@ -1433,6 +1560,21 @@ def _append_markdown_runs(paragraph, tokens, prefix=''):
         else:
             raise ValueError(f'不支持的行内 Markdown：{kind}')
 
+def _word_template(task_id, relative):
+    from .validate_analysis import citation_ranges
+    _, directory, _ = body_contract.load_directory(task_id)
+    for volume in (directory or {}).get('response_documents', []):
+        prefix = body_contract.volume_key(body_contract.document_name(volume)) + '/' if body_contract.multi_volume(directory) else ''
+        for node in body_contract._iter_nodes(volume.get('directory') or []):
+            path = 'body/' + prefix + body_contract.sanitize_name(body_contract.section_identity(node)) + '.docx'
+            if path != relative or node.get('交付形态') != '模板或附件填充':
+                continue
+            names = [p.name for p in sources_dir(task_id).iterdir() if p.is_file()]
+            if any(name.lower().endswith('.docx') for name, _, _ in citation_ranges(node.get('依据', ''), names, {'file': None})):
+                return node
+    return None
+
+
 @_tool_guard('创建')
 def docx_section_create(path: BodyDocxPath, title: str, markdown: str='', replace: bool=False) -> str:
     """创建正文节 docx 文件（work/body/ 下，每节一文件）。
@@ -1444,6 +1586,7 @@ def docx_section_create(path: BodyDocxPath, title: str, markdown: str='', replac
         path: 相对任务 work/ 的路径，如 body/技术部分/3.1 需求分析.docx（必须带 .docx）
         title: 节标题（写入文档一级标题样式，进目录域）
         markdown: 可选 Markdown 正文字符串，支持段落、标题、列表和表格，转换为原生 Word 结构。
+               有 Word 原件的模板或附件填充节点须省略，建空节后注入原件，再用 edit_docx 填空。
                建空节供素材注入或封面定向排版时可省略；图示和原件用对应工具。
         replace: 已存在的节重写时传 true；默认 false 不覆盖
     """
@@ -1456,6 +1599,12 @@ def docx_section_create(path: BodyDocxPath, title: str, markdown: str='', replac
         return f'[创建失败] {e}'
     blocks: list[dict] | None = None
     if markdown:
+        from ..services.writing_plan import for_section
+        planned = for_section(task_id, rel)
+        if not any(row['用途'] in {'事实填空', '排版', '用户授权撰写'} for row in planned):
+            return '[创建失败] 本节应复制所选原件/完整章节或批注缺口，不能用 Markdown 自行重写；请省略 markdown 建空节后按指引注入'
+        if _word_template(task_id, rel):
+            return '[创建失败] 本节为有 Word 原件的模板或附件填充节点，不能用 Markdown 重新编写。请省略 markdown 建空节；招标格式用 docx_source_inject 按完整格式区段注入，再用 edit_docx 只填必要空位，保留原文条款和表格；证明材料用 docx_image_insert 插入实际原件，缺料用批注。'
         try:
             body = _markdown_body_blocks(markdown)
         except ValueError as error:
@@ -1518,7 +1667,7 @@ def docx_section_create(path: BodyDocxPath, title: str, markdown: str='', replac
                             return f'[创建失败] Markdown 表格无法转换：{error}'
                     n_tables += 1
         dst.parent.mkdir(parents=True, exist_ok=True)
-        _set_material_usage(doc, [])
+        _set_material_usage(doc, {})
         _atomic_save(doc, dst)
     head = '[已重建] ' if replaced else '[已创建] '
     stat = f'正文 {n_init} 段' + (f'+表格 {n_tables} 张' if n_tables else '')
@@ -1563,40 +1712,19 @@ def docx_section_read(path: BodyDocxPath, table: Index | None = None, row: Index
                 + '\n'.join(f'[格内段{i}] {_accepted_text(p._p)}' for i, p in enumerate(cell.paragraphs, 1)))
     return '\n'.join(view_lines(doc))
 
-def _parse_material_ranges(lines: str) -> list[tuple[int, int]]:
-    """素材注入的 lines 参数：逗号/顿号分隔的「起-止」行号区间列表（容 L/l 前缀，
-    如 "L133-L318,L400-L450"）。解析失败抛 ValueError（消息给人话、由调用方转
-    注入失败文案）。"""
-    out: list[tuple[int, int]] = []
-    for seg in re.split('[，,、]', (lines or '').strip()):
-        seg = seg.strip()
-        if not seg:
-            continue
-        a, _, b = seg.partition('-')
-        try:
-            lo, hi = (int(a.strip().lstrip('Ll')), int(b.strip().lstrip('Ll')))
-        except ValueError:
-            raise ValueError('lines 须为「起-止」行号区间（如 133-318 或 L133-L318，多段用逗号分隔），取自素材块的勾选区间/精读指引') from None
-        if lo > hi:
-            lo, hi = (hi, lo)
-        out.append((lo, hi))
-    return out
-
 @_tool_guard('注入')
-def docx_material_inject(block_id: str, dest: BodyDocxPath, lines: str='') -> str:
+def docx_material_inject(block_id: str, dest: BodyDocxPath, chapter: str='') -> str:
     """把写作素材块注入正文节 docx（元素级拷贝：段落/表格含合并单元格、图片零转写）。
 
     用途：素材修订模式的底稿落地——检索（search_references）命中块后，用其块 id
     （blk_ 开头）把素材拷进目标节文件，格式与内容保真，后续用 edit_docx
-    定向修订。**块是拷贝授权范围、不是注入原子**：默认整块注入；本节只需要块内
-    某些章节时传 lines 只注入对应行号区间（先 read 精读块 md 挑区间；同一
-    内容区间不要进两节，节间查重兜底）。注入内容不带修订标记（干净底稿，修订
-    才标记）。仅支持 docx 原件的素材（历史标书大头）；pdf 等原件无可注入元素。
+    定向修订。只能采用授权范围内源一级/二级完整章节（包含全部下级图表），
+    不接受任意命中片段。PDF 素材整件全页转图引用，不自行重写。缺料用批注。
     Args:
         block_id: 素材块 id（search_references 命中的引用键 mt:<fid>:b:<块id> 中的块 id）
         dest: 目标节文件（须已用 docx_section_create 创建）
-        lines: 可选，只注入块内这些行号区间（如 L133-L318，多段逗号分隔；须完全
-               落在块的勾选区间内——授权围栏；缺省=整块）
+        chapter: 指引采用范围中的“整章”或“章：父标题 / 子标题”，重名时带搜索结果给出的序号。
+                 同一块在本节只选了一章时可省略；PDF 留空整件引用。
     """
     task_id = _task_id()
     if not task_id:
@@ -1608,8 +1736,13 @@ def docx_material_inject(block_id: str, dest: BodyDocxPath, lines: str='') -> st
     if not f:
         return '[注入失败] 素材文件记录缺失'
     src_path = materials_lib.mt_files_dir() / f['file_name']
+    if src_path.suffix.lower() == '.pdf':
+        if chapter:
+            return '[注入失败] PDF 素材须整件全页引用，不接受章节选择'
+        result = docx_image_insert(dest=dest, image=f"materials/files/{f['file_name']}")
+        return result if not result.startswith('[插图失败]') else result.replace('[插图失败]', '[注入失败]', 1)
     if src_path.suffix.lower() != '.docx':
-        return f"[注入失败] 素材「{f['file_name']}」原件不是 docx（{src_path.suffix or '无后缀'}），没有可保真注入的元素；请以文本方式参考该素材自行撰写"
+        return '[注入失败] 素材格式不支持完整引用，请选适用的 DOCX/PDF 原件或批注缺口；不能自行另写'
     try:
         dst, rel = _dest_path(task_id, dest, must_exist=True)
     except ValueError as e:
@@ -1626,45 +1759,30 @@ def docx_material_inject(block_id: str, dest: BodyDocxPath, lines: str='') -> st
             return '[注入失败] 素材重新解析后内容行号已变化，现有素材块的勾选区间会错位——请在写作素材库重新确认该文件的勾选（删除重建相关块）后再注入'
     if element_map is None:
         return '[注入失败] 素材元素映射不可用（解析未产出），请删除后重新上传该素材'
-    block_ranges = [(int(r[0]), int(r[1])) for r in b.get('ranges') or [] if isinstance(r, (list, tuple)) and len(r) == 2]
-    try:
-        req = _parse_material_ranges(lines)
-    except ValueError as e:
-        return f'[注入失败] {e}'
-    if req:
-        for lo, hi in req:
-            if not any((s <= lo and hi <= e for s, e in block_ranges)):
-                legal = '、'.join((f'L{s}-L{e}' for s, e in block_ranges)) or '（无）'
-                return f"[注入失败] 行号区间 {lo}-{hi} 超出素材块《{b.get('title') or b['id']}》的勾选范围（{legal}）——块是拷贝授权范围，只能在其勾选区间内挑选；需要块外内容请先在写作素材库调整勾选区间"
-        ranges = req
-    else:
-        ranges = block_ranges
-    idx = sorted({el for el, s, e in element_map if isinstance(el, int) and any((r[0] <= e and r[1] >= s for r in ranges))})
-    if not idx:
-        scope_hint = f'（lines 区间 {req}）' if req else ''
-        return '[注入失败] 素材块区间未映射到任何 docx 元素（可能只勾选了空段落）' + scope_hint
+    from ..services.writing_plan import for_section
+    planned = [row['采用范围'] for row in for_section(task_id, rel) if row['材料'] == b['id']]
+    selected = chapter or (planned[0] if len(planned) == 1 else '')
+    if not selected or selected not in planned:
+        return '[注入失败] 素材或完整章与本节指引不一致，请使用该行采用范围'
+    ranges = materials_lib.chapter_ranges(b, selected)
     with _docx_path_lock(dst):
+        source_hash = sha256_file(src_path)
         src = Document(str(src_path))
         dst_doc = Document(str(dst))
         body_style = _body_style(dst_doc)
         body_style_id = body_style.element.get(qn('w:styleId')) if body_style else None
-        children = list(src.element.body.iterchildren())
-        incoming = _sig_shingles(''.join((''.join(children[i].itertext()) for i in idx if i < len(children))))
+        elements = complete_word_elements(src, word_range_indices(element_map, ranges, len(src.element.body), chapter=True))
+        incoming = _sig_shingles(''.join(''.join(el.itertext()) for el in elements))
         if len(incoming) >= 5:
             cur = _sig_shingles(''.join(dst_doc.element.body.itertext()))
             if len(incoming & cur) / len(incoming) >= 0.6:
-                scope = '整块' if not req else '、'.join((f'L{lo}-L{hi}' for lo, hi in req))
+                scope = '、'.join(f'L{lo}-L{hi}' for lo, hi in ranges)
                 return f"[注入失败] 素材块《{b.get('title') or b['id']}》（{scope}）的内容已大量出现在 work/{rel}（已注入过）——注入是追加语义，重复注入会翻倍内容；确需重新贴底稿请先重建节文件（docx_section_create 传 replace=true）"
         sect = dst_doc.element.body.find(qn('w:sectPr'))
         n_para = n_tbl = n_img = 0
         copied: list = []
         src_heading_ids = _heading_style_ids(src)
-        for i in idx:
-            if i >= len(children):
-                continue
-            el = children[i]
-            if el.tag.split('}')[-1] not in ('p', 'tbl'):
-                continue
+        for el in elements:
             new_el = deepcopy(el)
             _strip_inner_sectpr(new_el)
             _strip_copy_residue(new_el, src_heading_ids)
@@ -1684,14 +1802,18 @@ def docx_material_inject(block_id: str, dest: BodyDocxPath, lines: str='') -> st
             return '[注入失败] 映射区间内没有可注入的段落/表格元素'
         n_style, style_remap = _merge_missing_styles(src, dst_doc, copied)
         n_num = _merge_missing_numbering(src, dst_doc, copied, style_id_remap=style_remap)
-        ref = b['id'] + (':' + ','.join(f'L{lo}-L{hi}' for lo, hi in req) if req else '')
-        _set_material_usage(dst_doc, material_usage(dst_doc) + [ref])
+        ref = b['id'] + ':' + ','.join(f'L{lo}-L{hi}' for lo, hi in ranges)
+        if sha256_file(src_path) != source_hash:
+            return '[注入失败] 素材原件在复制期间已变化，未保存；请核对当前选材'
+        receipts = material_receipts(dst_doc)
+        receipts[ref] = dict(adoption_receipt(dst_doc, copied), sha256=source_hash)
+        _set_material_usage(dst_doc, receipts)
         _atomic_save(dst_doc, dst)
     try:
         db.mt_touch_blocks([b['id']])
     except Exception:
         pass
-    scope = '整块' if not req else '、'.join((f'L{lo}-L{hi}' for lo, hi in req))
+    scope = '、'.join(f'L{lo}-L{hi}' for lo, hi in ranges)
     return f"[已注入] 《{b.get('title') or '素材块'}》（{scope}）→ work/{rel}：段落 {n_para} 个、表格 {n_tbl} 张、图片 {n_img} 张（内容与格式逐字节取自素材原件，样式引用沿用源文档）" + (f'，随迁样式定义 {n_style} 个、编号定义 {n_num} 组' if n_style or n_num else '') + '\n下一步：docx_section_read 拿段落序号 → edit_docx 定向修订（结合原文和本次承诺清单核对名称与参数）；有需要时用 check_name_residue 提示疑似旧名，结合上下文判断。'
 
 @_tool_guard('注入')
@@ -1701,7 +1823,7 @@ def docx_source_inject(source: str, dest: BodyDocxPath, lines: str='') -> str:
     用途：格式跟随与格式件节点（投标函/授权书/投标一览表等）——招标规定的格式
     原样拷入目标节文件（格式逐字节保真，不重排不走样），再用 edit_docx
     填空适配（表格空格子 fill、旧值 replace；承诺值出自清单、未定值用 docx_comment_add 加批注记待办）。
-    仅支持 docx 原件；pdf 等无可拷元素，按该来源的解析文本自行成形。注入内容
+    仅支持 DOCX；独立 PDF 原格式用 docx_image_insert 全页引用，无法定位完整原件时批注缺口，不重新编写。注入内容
     不带修订标记（干净底稿，填空改值才标记）。
     Args:
         source: 任务 sources/ 里的文件名（如 招标文件.docx、格式附件-投标函.docx；
@@ -1725,7 +1847,7 @@ def docx_source_inject(source: str, dest: BodyDocxPath, lines: str='') -> str:
     if not src_path.is_file():
         return f'[注入失败] sources/ 下没有文件：{name}（文件名以 check_pipeline_state 的 [sources]/[candidates] 段为准）'
     if src_path.suffix.lower() != '.docx':
-        return f"[注入失败] 「{name}」原件不是 docx（{src_path.suffix or '无后缀'}），没有可保真拷贝的元素；请按该来源的解析文本（work/parse）自行成形本节"
+        return f"[注入失败] 「{name}」原件不是 DOCX；独立 PDF 格式原件按指引整件插图，无法完整引用时批注缺口，不自行重写"
     lo = hi = None
     if (lines or '').strip():
         try:
@@ -1742,14 +1864,22 @@ def docx_source_inject(source: str, dest: BodyDocxPath, lines: str='') -> str:
         dst, rel = _dest_path(task_id, dest, must_exist=True)
     except ValueError as e:
         return f'[注入失败] {e}'
-    idx = sorted({el for el, s, e in _source_element_lines(src_path) if isinstance(el, int) and (lo is None or (s <= hi and e >= lo))})
-    if not idx:
-        return '[注入失败] 行号区间未映射到任何 docx 元素（核对 outline.json 的行号区间）'
+    from ..services import writing_plan
+    scope = f'L{lo}-L{hi}' if lo is not None else '整件'
+    planned = next((row for row in writing_plan.for_section(task_id, rel)
+                    if row['材料'] == 'sources/' + name and row['采用范围'] == scope), None)
+    if planned is None:
+        return '[注入失败] 原文件或范围与本节选材指引不一致，请先由主代理核对完整格式范围并更新指引'
+    if lo is not None:
+        writing_plan.template_range(task_id, name, scope, planned['招标依据'])
     with _docx_path_lock(dst):
+        source_hash = sha256_file(src_path)
         src = Document(str(src_path))
         dst_doc = Document(str(dst))
-        children = list(src.element.body.iterchildren())
-        incoming = _sig_shingles(''.join((''.join(children[i].itertext()) for i in idx if i < len(children))))
+        idx = (range(len(src.element.body)) if lo is None else
+               word_range_indices(_source_element_lines(src_path), [(lo, hi)], len(src.element.body), chapter=True))
+        elements = complete_word_elements(src, idx)
+        incoming = _sig_shingles(''.join(''.join(el.itertext()) for el in elements))
         if len(incoming) >= 5:
             cur = _sig_shingles(''.join(dst_doc.element.body.itertext()))
             if len(incoming & cur) / len(incoming) >= 0.6:
@@ -1759,12 +1889,7 @@ def docx_source_inject(source: str, dest: BodyDocxPath, lines: str='') -> str:
         n_para = n_tbl = n_img = 0
         copied: list = []
         src_heading_ids = _heading_style_ids(src)
-        for i in idx:
-            if i >= len(children):
-                continue
-            el = children[i]
-            if el.tag.split('}')[-1] not in ('p', 'tbl'):
-                continue
+        for el in elements:
             new_el = deepcopy(el)
             _strip_inner_sectpr(new_el)
             _strip_copy_residue(new_el, src_heading_ids)
@@ -1782,6 +1907,10 @@ def docx_source_inject(source: str, dest: BodyDocxPath, lines: str='') -> str:
             return '[注入失败] 区间内没有可拷贝的段落/表格元素'
         n_style, style_remap = _merge_missing_styles(src, dst_doc, copied)
         n_num = _merge_missing_numbering(src, dst_doc, copied, style_id_remap=style_remap)
+        if sha256_file(src_path) != source_hash:
+            return '[注入失败] 格式原件在复制期间已变化，未保存；请核对当前选材'
+        _set_document_variable(dst_doc, _ORIGINAL_VAR_PREFIX + 'source:' + name + ':' + scope,
+                               dict(adoption_receipt(dst_doc, copied), sha256=source_hash))
         _atomic_save(dst_doc, dst)
     scope = '整份文件' if lo is None else f'行号区间 {lo}-{hi}'
     return f'[已注入] 《{name}》（{scope}）→ work/{rel}：段落 {n_para} 个、表格 {n_tbl} 张、图片 {n_img} 张（内容与格式逐字节取自招标原件）' + (f'，随迁样式定义 {n_style} 个、编号定义 {n_num} 组' if n_style or n_num else '') + '\n下一步：docx_section_read 拿段落序号与表格格坐标 → edit_docx 填空（表格空格子 fill、旧值 replace；招标方信息保留、我方信息按承诺清单填，未定值用 docx_comment_add 加批注记待办——正文不写占位文字）→ validate_body 自查。'
@@ -1838,7 +1967,7 @@ def _place_after_anchor(doc: Document, p_el, after: str, label: str) -> tuple[st
         doc.element.body.append(p_el)
     return (None, '节末')
 
-def _insert_original_docx(doc, src: Path, after: str) -> tuple[str | None, str, str]:
+def _insert_original_docx(doc, src: Path, after: str):
     """复用元素迁移引擎，完整拷入公司 Word 原件，不经过预览图片筛选。"""
     original = Document(str(src))
     copied = []
@@ -1853,10 +1982,10 @@ def _insert_original_docx(doc, src: Path, after: str) -> tuple[str | None, str, 
         images += _migrate_images(original, doc, new)
         copied.append(new)
     if not copied:
-        return '[插图失败] Word 原件没有正文内容', '', ''
+        return '[插图失败] Word 原件没有正文内容', '', '', []
     err, where = _place_after_anchor(doc, copied[0], after, '[插图失败]')
     if err:
-        return err, '', ''
+        return err, '', '', []
     for previous, following in zip(copied, copied[1:]):
         previous.addnext(following)
     _merge_count, remap = _merge_missing_styles(original, doc, copied)
@@ -1864,7 +1993,7 @@ def _insert_original_docx(doc, src: Path, after: str) -> tuple[str | None, str, 
     _merge_missing_comments(original, doc, copied)
     paragraphs = sum(1 for el in copied for _ in el.iter(qn('w:p')))
     tables = sum(1 for el in copied for _ in el.iter(qn('w:tbl')))
-    return None, where, f'全部正文（段落 {paragraphs} 个、表格 {tables} 张、图片 {images} 张）'
+    return None, where, f'全部正文（段落 {paragraphs} 个、表格 {tables} 张、图片 {images} 张）', copied
 
 
 @_tool_guard('插图')
@@ -1880,11 +2009,12 @@ def docx_image_insert(dest: BodyDocxPath, image: str, after: str='', page: int=1
                knowledge/files/<原文件名>——search_company_assets 命中行会给出路径；
                knowledge/parse/<文件名>/images/ 下的预览图同样按完整原件插入；
                ②当前任务上传图 sources/<文件名>，相对当前任务目录；
-               ③任务 PDF 原件 sources/xxx.pdf——按 page 指定的单页插入。
+               ③素材 PDF 原件 materials/files/<原文件名>——整件全页引用；
+               项目独立 PDF 格式件在指引选择整件时同样全页引用。
                支持 png/jpg/bmp/gif/webp（webp 自动转 png 插入）；公司 DOCX 原件直接拷入。
         after: 插在该段落号之后（P 序号以 docx_section_read 视图为准，可带 P 前缀）；
                留空=追加到节末尾
-        page: 仅任务 sources/ PDF 的单页页号（1 起，默认 1）；公司资料忽略此参数，始终完整插入。
+        page: 仅非整件引用的任务 sources/ PDF 使用；已选整件原件始终插入所有页。
     """
     task_id = _task_id()
     if not task_id:
@@ -1921,20 +2051,34 @@ def docx_image_insert(dest: BodyDocxPath, image: str, after: str='', page: int=1
     if not src.is_file():
         return f'[插图失败] 原件或图片文件不存在：{image}（不能用预览图代替完整原件）'
     suffix = src.suffix.lower()
+    from ..services import writing_plan
+    planned = writing_plan.for_section(task_id, rel)
+    material = next((f for f in db.mt_list_files() if (materials_lib.mt_files_dir() / f['file_name']).resolve() == src), None)
+    source_whole = any(r['材料'] == f'sources/{src.name}' and r['采用范围'] == '整件' for r in planned) if segs[0] == 'sources' else False
+    whole = bool(asset or material or source_whole)
+    if all(row['用途'] == '报价批注' for row in planned) and not source_whole:
+        return '[插图失败] 报价栏目只能按本节指引插入完整格式原件，不插入其他图像或材料'
+    original_key = asset['id'] if asset else material['id'] if material else 'source:' + src.name + ':整件' if source_whole else None
+    if asset and not any(r['材料'] == asset['id'] and r['用途'] == '原件证明' for r in planned):
+        return '[插图失败] 本节指引没有选择该公司原件，请由主代理纠正选材后再注入'
+    if material and not any((b := db.mt_get_block(r['材料'])) and b['file_id'] == material['id']
+                            for r in planned if r['材料'].startswith('blk_')):
+        return '[插图失败] 本节指引没有选择该素材原件'
+    digest = hashlib.sha256(src.read_bytes()).hexdigest() if whole else None
     with _docx_path_lock(dst):
         doc = Document(str(dst))
-        variable_name = _ORIGINAL_VAR_PREFIX + asset['id'] if asset else None
-        digest = hashlib.sha256(src.read_bytes()).hexdigest() if asset else None
-        variables = doc.settings.element.find(qn('w:docVars'))
-        if variable_name and variables is not None:
-            previous = next((v for v in variables if v.get(qn('w:name')) == variable_name), None)
-            if previous is not None:
-                if previous.get(qn('w:val')) != digest:
-                    return '[插图失败] 已插入的公司资料原件已变化，请重建本节后重新引用'
-                return f'[已插图] {image} 已完整插入 work/{rel}，未重复插入'
+        existing = original_usage(doc)
+        if original_key in existing:
+            if existing[original_key]['sha256'] != digest:
+                return '[插图失败] 已插入的原件已变化，请重建本节后重新引用'
+            problems = receipt_issues(content_receipt(doc, list(doc.element.body), exact_text=True), [existing[original_key]])
+            if problems:
+                return '[插图失败] 已有采用记录与正文不一致：' + '；'.join(problems)
+            return f'[已插图] {image} 已完整插入 work/{rel}，未重复插入'
         before = _flatten_rejected(doc)
+        copied = []
         if suffix == '.docx' and asset:
-            err, where, stat = _insert_original_docx(doc, src, after)
+            err, where, stat, copied = _insert_original_docx(doc, src, after)
             if err:
                 return err
             src_label = image
@@ -1944,50 +2088,56 @@ def docx_image_insert(dest: BodyDocxPath, image: str, after: str='', page: int=1
                 n_pages = pdfium_kit.page_count(src)
                 if not n_pages:
                     return '[插图失败] PDF 原件没有页面'
-                if not asset and not 1 <= page <= n_pages:
+                if not whole and not 1 <= page <= n_pages:
                     return f'[插图失败] 页号超范围：该 PDF 共 {n_pages} 页（page 须 1-{n_pages}）'
-                pages = [page] if not asset else range(1, n_pages + 1)
-                src_label += f' 第 {page} 页（按页渲染）' if not asset else f' 全部 {n_pages} 页'
+                pages = range(1, n_pages + 1) if whole else [page]
+                src_label += f' 全部 {n_pages} 页' if whole else f' 第 {page} 页（按页渲染）'
             elif suffix in ('.png', '.jpg', '.jpeg', '.bmp', '.gif', '.webp'):
                 pages = [None]
             else:
                 return f"[插图失败] 「{image}」不是可插入的公司资料原件或图片（{suffix or '无后缀'}）"
             previous = None
-            with tempfile.TemporaryDirectory(prefix='bid-original-') as directory:
-                tmp_png = Path(directory) / 'page.png'
-                for pno in pages:
-                    if pno is not None:
-                        render_page_png(src, pno, tmp_png)
-                        data = tmp_png.read_bytes()
-                    elif suffix == '.webp':
-                        from PIL import Image
-                        with Image.open(src) as im:
-                            buf = BytesIO()
-                            im.convert('RGBA').save(buf, format='PNG')
-                        data = buf.getvalue()
-                        src_label += '（webp 已转 png）'
-                    else:
-                        data = src.read_bytes()
-                    p_el = _tracked_image_paragraph(doc, data)
-                    if previous is None:
-                        err, where = _place_after_anchor(doc, p_el, after, '[插图失败]')
-                        if err:
-                            return err
-                    else:
-                        p_el.get_or_add_pPr().get_or_add_pageBreakBefore().val = True
-                        previous.addnext(p_el)
-                    previous = p_el
+            directory = work_dir(task_id) / 'body/assets' / hashlib.sha256(rel.encode()).hexdigest()[:12] / (digest or hashlib.sha256(src.read_bytes()).hexdigest())[:16]
+            from ..services.section_write import assets_path
+            directory = assets_path(directory)
+            directory.mkdir(parents=True, exist_ok=True)
+            if whole:
+                import shutil
+                saved_source = directory / ('original' + suffix)
+                shutil.copyfile(src, saved_source)
+                if sha256_file(saved_source) != digest:
+                    return '[插图失败] 复制时原件已变化，未保存'
+                src = saved_source
+            for pno in pages:
+                tmp_png = directory / f'page-{pno or 1:04d}.png'
+                if pno is not None:
+                    render_page_png(src, pno, tmp_png)
+                    data = tmp_png.read_bytes()
+                elif suffix == '.webp':
+                    from PIL import Image
+                    with Image.open(src) as im:
+                        buf = BytesIO()
+                        im.convert('RGBA').save(buf, format='PNG')
+                    data = buf.getvalue()
+                    src_label += '（webp 已转 png）'
+                else:
+                    data = src.read_bytes()
+                p_el = _tracked_image_paragraph(doc, data)
+                if previous is None:
+                    err, where = _place_after_anchor(doc, p_el, after, '[插图失败]')
+                    if err:
+                        return err
+                else:
+                    p_el.get_or_add_pPr().get_or_add_pageBreakBefore().val = True
+                    previous.addnext(p_el)
+                previous = p_el
+                copied.append(p_el)
             stat = f'图片 {len(pages)} 张，全宽居中、带插入修订标记'
         if suffix != '.docx' and _flatten_rejected(doc) != before:
             return '[插图失败] 修订标记自校验未通过（未保存，文件未变）——请重试或换图源'
-        if variable_name:
-            if variables is None:
-                variables = OxmlElement('w:docVars')
-                doc.settings.element.append(variables)
-            variable = OxmlElement('w:docVar')
-            variable.set(qn('w:name'), variable_name)
-            variable.set(qn('w:val'), digest)
-            variables.append(variable)
+        if original_key:
+            receipt = dict(adoption_receipt(doc, copied, exact_text=True), sha256=digest)
+            _set_document_variable(doc, _ORIGINAL_VAR_PREFIX + original_key, receipt)
         _atomic_save(doc, dst)
     if asset:
         from ..services.asset_usage import record_read
@@ -2008,7 +2158,7 @@ def docx_html_figure(dest: BodyDocxPath, html: str, after: str='', caption: str=
     用途：系统界面/功能页的原型图——模型只写 HTML，渲染由应用自带的前端 webview
     完成（隐藏 iframe + html2canvas，本机离线、零外部依赖）。适用于「方案节要展示
     系统长什么样」的场景；不适用于真实系统截图（那是 docx_image_insert 的事）。
-    按写作指引「图示」列的原型计划调用，计划外不配图。
+    仅用户明确要求新增原型图且已在本节指引说明时调用；素材已有图随整章注入，不重画。
     Args:
         dest: 目标节文件（相对任务 work/，须已用 docx_section_create 创建）
         html: 原型页 HTML——**全部样式内联**（<style> 或 style 属性），禁外链
@@ -2483,28 +2633,35 @@ def edit_docx(path: BodyDocxPath, edits: RevisionEdits) -> str:
         doc = Document(str(dst))
 
         def failure(detail, location=None, find=None):
-            # The staged on-disk original has not been saved. Reuse it only on failure;
-            # do not expose the partially edited in-memory draft or cache every cell.
-            original = Document(str(dst))
             witness = ''
-            if location is not None:
-                t, r, c = location
-                paragraphs = original.tables[t - 1].cell(r - 1, c - 1).paragraphs
-                witness = f'\n选定单元格T{t}R{r}C{c}当前原文（整批未保存，不含批内临时修改）：\n' + '\n'.join(_accepted_text(p._p) for p in paragraphs)
-                if find:
-                    matches = [f'T{ti}R{ri}C{ci}' for ti, table in enumerate(original.tables, 1)
-                               for ri, row in enumerate(table.rows, 1) for ci, cell in enumerate(row.cells, 1)
-                               if any(find in _accepted_text(p._p) for p in cell.paragraphs)]
-                    witness += '\n精确匹配位置：' + ('、'.join(matches) if matches else '原稿中未找到同一格内段落的该原文')
-                    witness += '\n这些是原稿实际精确匹配，不自动换格或替换；用docx_section_read传table/row/col核对完整单元格后重做。'
-            return ('[修订失败] ' + detail + witness + '\n本批未保存。按下方原稿真实位置和原文重做，不遍历猜段号；'
-                    'P4对应para=4，T1R2C3对应table=1,row=2,col=3，均为整数；段落和表格定位不能混传。\n'
-                    + '\n'.join(view_lines(original)))
+            if location is not None and find:
+                original = Document(str(dst))
+                matches, seen = [], set()
+                for ti, table in enumerate(original.tables, 1):
+                    for ri, row in enumerate(table.rows, 1):
+                        for ci, cell in enumerate(row.cells, 1):
+                            if cell._tc in seen:
+                                continue
+                            seen.add(cell._tc)
+                            if any(find in _accepted_text(p._p) for p in cell.paragraphs):
+                                matches.append((ti, ri, ci))
+                if len(matches) == 1 and matches[0] != location:
+                    t, r, c = matches[0]
+                    witness = f'\n原稿唯一匹配候选：T{t}R{r}C{c}，请定点回读核对。'
+            return ('[修订失败] ' + detail + witness
+                    + '\n本批未保存。用 docx_section_read 按原坐标回读，再提交仍需执行的整批编辑。')
 
         try:
             items = [item.model_dump(exclude_none=True) for item in EDITS.validate_python(edits, strict=True)]
         except ValueError as error:
             return failure(str(error))
+        template = _word_template(task_id, rel)
+        if template:
+            if body_contract.is_pricing(template['目录名称']):
+                return failure('报价内容保留原文，不填写或改写；只用docx_comment_add添加Word批注请用户后续补充，不发起补充提问。')
+            for item in items:
+                if item['action'] not in ('replace', 'fill'):
+                    return failure('Word格式件只填原有空位，不能增删段落。缺值保留原空白，用docx_comment_add添加真正的Word批注。')
         para_items = [item for item in items if 'para' in item]
         cell_items = [item for item in items if 'table' in item]
         paras = doc.paragraphs
@@ -2885,17 +3042,10 @@ def docx_assemble_volume() -> str:
     节文件即按树序并入**（拷原件填空的格式件本就是标书组成部分）、未产出的按
     附件对待不占整本位（返回行点名且阻止发布）。标题使用原生多级列表关联
     Heading 1–9；格式取目录产物的 numbering 字段，缺省 1/1.1/1.1.1；
-    封面不占序，可按招标要求设置第X章/一、（一）/不编号。目录前若还有非封面
-    前置材料，须先明确其计页规则，否则拒绝合册。「目录」节点
-    无节文件→**目录页由本工具机械生成**（Word原生目录域，排版后填入真实页码缓存；Word/WPS可继续原生更新；未产出附件节标「另附」）；有旧目录节文件→保留附注及表格，纯索引由原生目录重建。子树无任何将产出叶子的容器不发章标题（空壳
-    章抑制，信息走目录页「另附」行）。
-    **整本=交付态**：节内修订标记并入时按「接受全部修订」压平（未接受修订
-    前不再新旧内容并存；节文件保留修订供审阅，改内容回节文件层改再重合册）；
-    拷入的树外标题段（节内小标题/素材自带标题）摘出大纲层级——导航窗格与
-    自动目录只剩章节骨架，视觉样式不变；「目录」节并入后与实收章节机械对账，
-    不符（列了没有的/漏了实有的）点名提醒。
-    树首节点为「封面」时（tender-outline 的结构约定）整本首页即封面页：跳过册名
-    大标题与封面节点自身标题、独立无页码封面节；目录节从第1页开始，目录、正文和附件共同计数。缺失的正文节文件逐个点名，不中断其余节。**整本是派生产物**：改内容
+    每册按封面、自动目录、正文的固定顺序合册。封面独立无页码，目录从第1页
+    开始计页，正文在目录结束后另起一页。封面没有原文格式时以已确认的项目信息
+    生成。模板填充类节点按实际成稿并入；缺少章节时不发布整册。
+    节内修订按「接受全部修订」压平，树外标题不进入目录。整本是派生产物，改内容
     回节文件层改（或让模型改）再重新调用本工具覆盖合册，直接手改整本会被下次
     合册覆盖。**章节齐全且没有待校验写入时，合册自动发布为整本标书产物**（每册
     一条；docx 内容未变不重复发布）；否则只保留工作区合册，不覆盖旧发布包。
@@ -2906,9 +3056,12 @@ def docx_assemble_volume() -> str:
     _, content, _ = body_contract.load_directory(task_id)
     if content is None:
         return '[合册失败] 无投标目录产物（或内容不可读）——合册按目录树排序，请先 tender-outline 生成目录'
-    docs = [d for d in content.get('response_documents') or [] if d.get('directory')]
+    docs = content.get('response_documents') or []
     if not docs:
         return '[合册失败] 目录产物没有响应文件树'
+    from ..services.outline_requirements import check_front_pages
+    for doc in docs:
+        check_front_pages(doc)
     multi = body_contract.multi_volume(content)
     numberer_scheme = str(content.get('numbering') or '').strip() or 'decimal'
     wroot = work_dir(task_id).resolve()
@@ -2921,10 +3074,22 @@ def docx_assemble_volume() -> str:
     volume_rels = {f"body/{body_contract.VOLUME_PREFIX}{body_contract.volume_key(body_contract.document_name(d))}.docx" for d in docs}
     known_body_paths = {'body/' + (body_contract.volume_key(vol) + '/' if multi else '') + body_contract.sanitize_name(title) + '.docx'
                         for vol, title, _ in body_contract.body_nodes_for_task(task_id, content)}
-    unassigned = {p.relative_to(wroot).as_posix() for p in (wroot / 'body').rglob('*.docx')} - known_body_paths - volume_rels
+    published_volumes = {'body/' + body_contract.VOLUME_PREFIX + body_contract.volume_key(row['display_name']) + '.docx'
+                         for row in db.list_artifact_index(task_id=task_id) if row['kind'] == 'tender.volume'}
+    unassigned = {p.relative_to(wroot).as_posix() for p in (wroot / 'body').rglob('*.docx')} - known_body_paths - volume_rels - published_volumes
     pending = set(read_build_state(task_id).get('pending_sections', {})) & known_body_paths
     if pending:
         return '[合册失败] 以下章节写入后尚未校验：' + '、'.join(sorted(pending)) + '；请对每章调用 validate_body，然后重新合册。'
+    from ..services import build_state, writing_plan
+    from ..parse.docx_text import load_text_document
+    plan_errors = build_state.guide_reference_issues(task_id, (wroot / 'body/写作指引.md').read_text(encoding='utf-8'))
+    for section in build_state.sections(task_id):
+        path = wroot / section['path']
+        if path.is_file():
+            plan_errors.extend(section['path'] + '：' + issue for issue in
+                               writing_plan.adoption_issues(task_id, section['path'], load_text_document(path)[0], path))
+    if plan_errors:
+        return '[合册失败] 逐章选材/实际采用未完整落实：' + '；'.join(plan_errors)
     seen_vols: dict[str, str] = {}
     for doc in docs:
         vol = body_contract.document_name(doc)
@@ -2937,20 +3102,13 @@ def docx_assemble_volume() -> str:
         dst_rel = f'body/{body_contract.VOLUME_PREFIX}{vol_key}.docx'
         nodes = list(_tree_nodes(doc.get('directory') or []))
         self_numbered: list[str] = []
-        has_cover = bool(nodes) and nodes[0][0] == 1 and (not nodes[0][2]) and (body_contract.sanitize_name(nodes[0][1]) == _COVER_NODE_NAME)
-        if nodes and (not has_cover) and (nodes[0][0] == 1) and (not nodes[0][2]) and ('封面' in nodes[0][1]):
-            reports.append(f'{vol}：树首节点「{nodes[0][1]}」含「封面」但非约定名「封面」，未按封面页处理（会发标题并占编号）——如需封面页请在目录产物中把该节点命名为「封面」')
-        toc_node_idx = next((i for i, (d, t, c, _m, _n) in enumerate(nodes) if d == 1 and (not c) and (body_contract.sanitize_name(t) == _TOC_NODE_NAME)), None)
-        if toc_node_idx is not None and any(title not in ('封面','目录') for _depth,title,_children,_mode,_node in nodes[:toc_node_idx]):
-            raise ValueError('目录前存在封面以外的前置材料；目录从1开始时其计页规则须明确，原文件未改动')
         empty_ids = _empty_containers(doc.get('directory') or [], wroot, vol_dir)
         out = _new_document()
         document_format.apply(out, format_rules)
         from ..services.heading_numbering import HeadingNumbering
         numberer = HeadingNumbering(out, numberer_scheme)
-        if not has_cover:
-            out.add_heading(vol, 0)
         merged = n_img = n_comment = n_cap = n_sub = 0
+        merged_receipts = []
         cap_counters: dict = {}
         missing: list[str] = []
         unfilled: list[tuple[str, int]] = []
@@ -2959,19 +3117,21 @@ def docx_assemble_volume() -> str:
         dup_content: list[tuple[str, str]] = []
         self_volumed: list[str] = []
         placeholders: list[str] = []
-        issued_titles: list[str] = []
         toc_entries: list[tuple[str, str, int]] = []
-        toc_pending = False
         toc_anchor = None
-        no_toc_start = None
-        toc_lines: list[str] | None = None
-        manual_toc_elements = []
-        seen_chapter = False
         recorded = read_build_state(task_id)
         owned_paths = set(recorded.get('sections', {})) | set(recorded.get('pending_sections', {}))
         for idx, (depth, title, is_container, mode, node) in enumerate(nodes):
-            if has_cover and toc_node_idx is None and idx == 1:
-                no_toc_start = out.add_paragraph()._p
+            if idx == 1:
+                toc_anchor = _body_tail(out)
+                continue
+            is_cover = idx == 0
+            if is_cover and mode == '目录容器':
+                from ..services.bidder import require_confirmed
+                snapshot = require_confirmed(task_id)['snapshot']
+                document_pagination.add_cover(out, db.get_task(task_id)['title'],
+                                              vol if multi else '', snapshot)
+                continue
             node_path = 'body/' + (vol_dir + '/' if vol_dir else '') + body_contract.sanitize_name(body_contract.section_identity(node)) + '.docx'
             if id(node) in empty_ids and node_path not in owned_paths and not (wroot / node_path).is_file():
                 suppressed.append(title)
@@ -2980,38 +3140,18 @@ def docx_assemble_volume() -> str:
                 self_numbered.append(title)
             stem = body_contract.sanitize_name(body_contract.section_identity(node))
             rel_src = f'body/{vol_dir}/{stem}.docx' if vol_dir else f'body/{stem}.docx'
-            is_toc_node = idx == toc_node_idx
-            if is_toc_node:
-                toc_pending = True
-                toc_anchor = _body_tail(out)
-                seen_chapter = True
-                if not (wroot / rel_src).is_file():
-                    continue
             h = None
-            if not is_container and mode in body_contract.NON_PROSE_DELIVERY:
-                if not (wroot / rel_src).is_file():
-                    if is_toc_node:
-                        toc_pending = True
-                        toc_anchor = _body_tail(out)
-                        continue
-                    unfilled.append((title, depth))
+            if not is_container and mode in body_contract.NON_PROSE_DELIVERY and not (wroot / rel_src).is_file():
+                unfilled.append((title, depth))
+                if not is_cover:
                     toc_entries.append(('', f'{title}（另附）', depth))
-                    continue
-            if is_toc_node:
-                pass
-            elif has_cover and idx == 0:
-                seen_chapter = True
-            else:
-                front_matter = toc_node_idx is not None and idx < toc_node_idx
+                continue
+            if not is_cover:
                 h = out.add_heading(title, min(depth, 9))
                 prefix = numberer.heading(h._p, min(depth, 9))
-                if not is_toc_node:
-                    issued_titles.append(title)
-                    toc_entries.append((prefix, title, depth))
+                toc_entries.append((prefix, title, depth))
                 if depth == 1:
-                    if seen_chapter:
-                        h.paragraph_format.page_break_before = True
-                    seen_chapter = True
+                    h.paragraph_format.page_break_before = True
             if is_container and not (wroot / rel_src).is_file() and rel_src not in known_body_paths:
                 continue
             src_path = wroot / rel_src
@@ -3051,9 +3191,9 @@ def docx_assemble_volume() -> str:
                     children = children[:own_index] + children[own_index+1:]
             if h is not None and not leading:
                 children = _drop_redundant_opening_heading(children, src, own_names)
-            if toc_lines is None and _toc_normalize(title) == '目录':
-                toc_lines = [t for t in section_text_lines(src) if t.strip() and len(t.strip()) <= 60]
+            expected_copy = content_receipt(src, children)
             copied: list = []
+            leading_copies = []
             src_heading_ids = _heading_style_ids(src)
             for el in children:
                 new_el = deepcopy(el)
@@ -3066,28 +3206,34 @@ def docx_assemble_volume() -> str:
                 sect = out.element.body.find(qn('w:sectPr'))
                 if h is not None and el in leading:
                     h._p.addprevious(new_el)
+                    leading_copies.append(new_el)
                 elif sect is not None:
                     sect.addprevious(new_el)
                 else:
                     out.element.body.append(new_el)
-            front_zone = toc_node_idx is not None and idx < toc_node_idx
-            if not (front_zone or is_toc_node or mode in body_contract.NON_PROSE_DELIVERY or (has_cover and idx == 0)):
+            copy_issues = receipt_issues(content_receipt(out, copied), [expected_copy])
+            if copy_issues:
+                return '[合册失败] ' + title + '：' + '；'.join(copy_issues)
+            merged_receipts.append(expected_copy)
+            if not (is_cover or mode in body_contract.NON_PROSE_DELIVERY):
                 n_sub += _restyle_subhead_levels(out, copied, src, src_heading_ids, depth)
-            if has_cover and idx == 0:
+            if is_cover:
                 document_format.preserve_cover(src,copied)
+                document_pagination.clear_cover_breaks(copied)
             _style_n, style_remap = _merge_missing_styles(src, out, copied)
             if h is not None:
                 _remove_leading_page_breaks(copied)
+                if leading_copies and h.paragraph_format.page_break_before:
+                    document_pagination.start_page(leading_copies[0])
+                    h.paragraph_format.page_break_before = False
             _merge_missing_numbering(src, out, copied, style_id_remap=style_remap)
             _demote_extra_headings(out, copied)
             # 迁移素材编号后再分配整册编号，避免误把输出列表当作源列表重映射。
-            numberer.subheads(copied, depth if not (front_zone or is_toc_node or mode in body_contract.NON_PROSE_DELIVERY) else 0, _SELF_NUMBERED)
-            if is_toc_node:
-                manual_toc_elements.extend(copied)
+            numberer.subheads(copied, depth if not (is_cover or mode in body_contract.NON_PROSE_DELIVERY) else 0, _SELF_NUMBERED)
             cap_ids = _caption_style_ids(src)
             if cap_ids:
                 n_cap += _renumber_captions(copied, cap_ids, max(numberer.counters[1], 1), cap_counters, numberer_scheme != 'none')
-            if not is_toc_node and not (has_cover and idx == 0):
+            if not is_cover:
                 document_format.apply(out, format_rules, copied)
             comment_elements = list(copied)
             for own_title in own_titles:
@@ -3112,33 +3258,13 @@ def docx_assemble_volume() -> str:
             detail = f"（{'；'.join(notes)}）" if notes else '（目录树无叶子节点）'
             reports.append(f'{vol}：无已写节文件{detail}，未产出整本')
             continue
+        if toc_anchor is None:
+            reports.append(f'{vol}：缺少封面成稿，未产出整本')
+            continue
         document_format.compact_heading_stacks(out)
-        toc_rows = []
-        if toc_pending:
-            # 手写目录中的纯索引清单由原生目录替换；正文附注和表格不丢弃。
-            titles = {_toc_normalize(prefix+title) for prefix,title,_depth in toc_entries}
-            toc_start,toc_rows = _insert_mechanical_toc(out,toc_anchor,toc_entries)
-            field_depth = 0
-            for element in manual_toc_elements:
-                if element.tag != qn('w:p'):
-                    continue
-                instructions=' '.join(t.text or '' for t in element.iter(qn('w:instrText')))
-                is_field=field_depth>0 or bool(re.search(r'\bTOC\b', instructions))
-                text=_toc_normalize(_accepted_text(element))
-                ps=element.find('./'+qn('w:pPr')+'/'+qn('w:pStyle'))
-                style=(ps.get(qn('w:val')) or '').lower() if ps is not None else ''
-                remove=is_field or text in titles or text=='目录' or bool(re.fullmatch(r'toc\d+',style))
-                if is_field:
-                    field_depth=max(0,field_depth+sum(1 if e.get(qn('w:fldCharType'))=='begin' else -1 if e.get(qn('w:fldCharType'))=='end' else 0 for e in element.iter(qn('w:fldChar'))))
-                if remove:
-                    _retain_title_comment_anchors(element,toc_start)
-                    element.getparent().remove(element)
-            document_pagination.configure_sections(out,toc_start,has_cover,format_rules)
-            reports.append(f'{vol}：目录页已生成（{len(toc_rows)} 条；原生目录域，由Office/WPS打开时计算页码）')
-        else:
-            if has_cover and no_toc_start is None:
-                raise ValueError('只有封面时无法确定正文起页位置，请核对目录')
-            document_pagination.configure_sections(out,no_toc_start,has_cover,format_rules)
+        toc_start,toc_rows = _insert_mechanical_toc(out,toc_anchor,toc_entries)
+        document_pagination.configure_sections(out,toc_start,format_rules)
+        reports.append(f'{vol}：目录页已生成（{len(toc_rows)} 条，页码由 Word 或 WPS 打开时更新）')
         try:
             dst, rel = _dest_path(task_id, f'body/{body_contract.VOLUME_PREFIX}{body_contract.volume_key(vol)}.docx', must_exist=False)
         except ValueError as e:
@@ -3148,19 +3274,21 @@ def docx_assemble_volume() -> str:
             # 先完成域/书签核验再覆盖工作稿；不调用外部软件、不生成PDF。
             with tempfile.TemporaryDirectory(prefix='bid-word-fields-') as layout_dir:
                 layout_path = Path(layout_dir)/'volume.docx'
-                pagination = document_pagination.finalize(out,layout_path,toc_rows,has_cover,format_rules,toc_pending)
+                pagination = document_pagination.finalize(out,layout_path,toc_rows)
+            merge_issues = receipt_issues(content_receipt(out, list(out.element.body)), merged_receipts)
+            if merge_issues:
+                return '[合册失败] 最终整册内容不完整：' + '；'.join(merge_issues)
             _atomic_save(out, dst)
             from ..services.export_validation import document_digest
             if document_digest(dst) != pagination['export_verification']['document_digest']:
                 raise ValueError('最终合册与已校验Word不一致，未发布')
             dst.with_suffix('.pagination.json').write_text(json.dumps(pagination,ensure_ascii=False,indent=2))
-            reports.append(f'{vol}：已生成标题编号及页脚；' + ('Word原生目录由Office/WPS打开时更新' if toc_pending else '未设置目录页'))
+            reports.append(f'{vol}：已生成标题编号及页脚')
             from ..services import build_state
-            pending = build_state.read(task_id).get('pending_sections', {})
-            pending_titles = [title for path, title in merged_once.items() if path in pending]
+            blockers = build_state.volume_blockers(task_id, vol)
             # 部分或待校验的合册留在工作区，不能覆盖旧发布包及发布印记。
-            if pending_titles:
-                pub_line = f'{vol}：待校验章节（{"、".join(pending_titles)}），未发布整册；请校验后重新合册'
+            if blockers:
+                pub_line = f'{vol}：整册未就绪，草稿已保存，未发布：' + '；'.join(blockers)
             elif missing or unfilled or self_volumed or dup_content or unassigned:
                 pub_line = f'{vol}：本册章节未全部并入，未发布整册；请补齐后重新合册'
                 if unassigned:
@@ -3193,20 +3321,6 @@ def docx_assemble_volume() -> str:
         if dup_content:
             pairs = '；'.join((f'「{t}」与「{f}」' for t, f in dup_content[:6])) + ('…' if len(dup_content) > 6 else '')
             reports.append(f'⚠️ {vol}：{len(dup_content)} 处清洗后同名的节点（{pairs}）——同名内容只并入一次，整本会出现有标题无内容的节；请改目录标题其一后重新合册')
-        if toc_lines:
-            toc_pairs = [(t, _toc_normalize(t)) for t in toc_lines]
-            toc_keys = [k for _t, k in toc_pairs if k]
-            issued_pairs = [(t, _toc_normalize(t)) for t in issued_titles]
-            extra = [t for t, k in toc_pairs if k and k not in ('目录', '封面') and (not _toc_match(k, [ik for _it, ik in issued_pairs if ik]))]
-            absent = [t for t, k in issued_pairs if k and k not in ('目录', '封面') and (not _toc_match(k, toc_keys))]
-            if extra or absent:
-                bits = f'⚠️ {vol}：目录页与正文对账不符'
-                if extra:
-                    bits += '——目录页列了但整本没有 ' + str(len(extra)) + ' 项：' + '、'.join(extra[:6]) + ('…' if len(extra) > 6 else '')
-                if absent:
-                    bits += '；整本有但目录页未列 ' + str(len(absent)) + ' 项：' + '、'.join(absent[:6]) + ('…' if len(absent) > 6 else '')
-                bits += '（修订目录节文件后重新合册；按附件对待未产出的节在目录页标注「另附」或不列）'
-                reports.append(bits)
         if self_numbered:
             shown = '、'.join(self_numbered[:6]) + ('…' if len(self_numbered) > 6 else '')
             reports.append(f'⚠️ {vol}：{len(self_numbered)} 个目录节点名自带编号（{shown}）——合册已再按树序自动编号，会出现「第一章 一、xxx」式双重编号；请在目录产物中把节点名改为不带编号的纯标题后重新合册')
@@ -3215,7 +3329,7 @@ def docx_assemble_volume() -> str:
     if body_root.is_dir():
         for p in sorted(body_root.rglob('*.docx')):
             rel_path = p.relative_to(wroot).as_posix()
-            if rel_path in volume_rels or rel_path in consumed:
+            if rel_path in volume_rels or rel_path in published_volumes or rel_path in consumed:
                 continue
             orphans.append(rel_path)
     lines = ['[已合册]', *reports]

@@ -573,7 +573,7 @@ def mt_block_counts() -> dict[str, int]:
         conn.close()
     return {r['file_id']: int(r['n']) for r in rows}
 
-def kb_search_segments(match_expr: str, limit: int=8, *, domain: str | None=None, company_id: str='all', doc_type: str | None=None, exclude_identity: bool=False) -> list[dict]:
+def kb_search_segments(match_expr: str, limit: int=8, *, domain: str | None=None, company_id: str='all', doc_type: str | None=None, exclude_identity: bool=False, distinct_items: bool=False) -> list[dict]:
     conditions=['kb_segments MATCH ?'];args=[match_expr]
     if exclude_identity:conditions.append("(section_path IS NULL OR section_path<>'§identity')")
     if domain=='mt':conditions.append("item_id IN (SELECT id FROM mt_files)")
@@ -586,7 +586,14 @@ def kb_search_segments(match_expr: str, limit: int=8, *, domain: str | None=None
         if doc_type:conditions.append('item_id IN (SELECT id FROM kb_items WHERE doc_type=?)');args.append(doc_type)
     conn=_conn()
     try:
-        rows=conn.execute('SELECT item_id,section_path,material_id,line_start,line_end,page_start,body,bm25(kb_segments) AS rank FROM kb_segments WHERE '+' AND '.join(conditions)+' ORDER BY rank LIMIT ?',[*args,limit]).fetchall()
+        query='SELECT item_id,section_path,material_id,line_start,line_end,page_start,body,bm25(kb_segments) AS rank FROM kb_segments WHERE '+' AND '.join(conditions)
+        if distinct_items:
+            # 先按文件挑最佳片段再限制文件数，避免一个长报告占满全部候选。
+            query=('WITH matched AS MATERIALIZED ('+query+') '
+                   'SELECT item_id,section_path,material_id,line_start,line_end,page_start,body,rank '
+                   'FROM (SELECT matched.*,row_number() OVER (PARTITION BY item_id ORDER BY rank) AS item_row FROM matched) '
+                   'WHERE item_row=1')
+        rows=conn.execute(query+' ORDER BY rank LIMIT ?',[*args,limit]).fetchall()
         return [dict(r) for r in rows]
     finally:conn.close()
 

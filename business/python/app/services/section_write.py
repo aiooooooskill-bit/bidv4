@@ -16,13 +16,24 @@ def destination(path):
     active = _active.get()
     if active is None:
         return path
-    target, staged = active
+    target, staged, _, _ = active
     if path.resolve() != target:
         raise ValueError('单节写入目标发生变化，未保存')
     return staged
 
 
-def execute(tid, relative, session, consumed_source, replace, operation):
+def assets_path(final):
+    active = _active.get()
+    if active is None:
+        return final
+    _, staged, assets, root = active
+    relative = final.relative_to(root)
+    candidate = staged.parent / 'assets' / relative
+    assets[final] = candidate
+    return candidate
+
+
+def execute(tid, relative, session, consumed_sources, replace, operation, tool_name):
     from ..tools.docx_ops import _dest_path, _docx_path_lock
     target, relative = _dest_path(tid, relative, must_exist=False)
     with TemporaryDirectory(prefix='.section-write-', dir=artifact_store.work_dir(tid)) as directory:
@@ -32,13 +43,41 @@ def execute(tid, relative, session, consumed_source, replace, operation):
         if original is not None:
             staged.write_bytes(original)
         before_hash = page_flow.file_hash(staged) if staged.is_file() else None
-        token = _active.set((target.resolve(), staged))
+        assets = {}
+        token = _active.set((target.resolve(), staged, assets, artifact_store.work_dir(tid) / 'body/assets'))
         try:
             result = operation()
         finally:
             _active.reset(token)
         if not staged.is_file() or page_flow.file_hash(staged) == before_hash or re.match(r'^\[[^\]]*失败\]', str(result)):
             return result
+        if tool_name == 'edit_docx':
+            from .section_revalidation import _admission
+            if _admission(tid, session, relative):
+                # 明确的局部修订可删改技术底稿；生成阶段仍须保全完整章。
+                # 只更新既有采用记录，不改证明原件的完整性基线。
+                from io import BytesIO
+                from docx import Document
+                from ..tools.docx_ops import material_receipts, content_receipt, _set_material_usage, _atomic_save
+                doc = Document(str(staged))
+                receipts = material_receipts(doc)
+                if receipts and original is not None:
+                    previous_doc = Document(BytesIO(original))
+                    previous = content_receipt(previous_doc, list(previous_doc.element.body))
+                    actual = content_receipt(doc, list(doc.element.body))
+                    removed = set(previous['paragraph_ids']) - set(actual['paragraph_ids'])
+                    cleared = set(previous['nonempty_ids']) - set(actual['nonempty_ids'])
+                    for receipt in receipts.values():
+                        if 'paragraph_ids' not in receipt:
+                            continue
+                        keep = [pid for pid in receipt['paragraph_ids'] if pid not in removed]
+                        if not keep:
+                            continue  # 全部删除须重新选材；不抹掉原有不完整问题。
+                        receipt['paragraphs'] -= len(receipt['paragraph_ids']) - len(keep)
+                        receipt['paragraph_ids'] = keep
+                        receipt['nonempty_ids'] = [pid for pid in receipt['nonempty_ids'] if pid not in cleared]
+                    _set_material_usage(doc, receipts)
+                    _atomic_save(doc, staged)
         # Existing multi-file writes take the same publication-lock -> DOCX-lock order.
         # No shared publication lock is held while the model tool builds/renders its draft.
         with artifact_store.write_lock(), _docx_path_lock(target):
@@ -47,20 +86,32 @@ def execute(tid, relative, session, consumed_source, replace, operation):
             state_path = artifact_store.work_dir(tid) / 'body/.build-state.json'
             before_state = state_path.read_text() if state_path.is_file() else None
             value = build_state.read(tid)
-            if consumed_source:
-                source_usage.record_read_value(value, session, consumed_source)
+            source_usage.record_use(tid, value, relative, consumed_sources, replace)
             from .asset_usage import attach_reads
             # Validate prospective dependencies without publishing file or metadata.
-            attach_reads(tid, deepcopy(value), relative, session, replace)
+            attach_reads(tid, deepcopy(value), relative, session, replace, document_path=staged)
             restore = None
             removed_points = []
+            published_assets = []
+            word_published = False
             try:
+                for final, candidate in assets.items():
+                    if final.exists():
+                        for part in candidate.iterdir():
+                            existing = final / part.name
+                            if not existing.is_file() or page_flow.file_hash(existing) != page_flow.file_hash(part):
+                                raise ValueError('同版本原件或页图与已保存副本不一致，未提交本次正文')
+                    else:
+                        final.parent.mkdir(parents=True, exist_ok=True)
+                        candidate.replace(final)
+                        published_assets.append((final, candidate))
                 target.parent.mkdir(parents=True, exist_ok=True)
                 staged.replace(target)
+                word_published = True
                 section = next((s for s in build_state.sections(tid) if s['path'] == relative), None)
                 if section:
                     build_state._record_write_locked(tid, section, value, session, replace)
-                elif consumed_source:
+                elif consumed_sources:
                     build_state.save(tid, value)
                 if replace and original is not None:
                     points = target.with_name(target.name + '.restorepoints')
@@ -71,11 +122,14 @@ def execute(tid, relative, session, consumed_source, replace, operation):
                         removed_points.append((old, old.read_bytes()))
                         old.unlink()
             except Exception:
-                if original is None:
-                    target.unlink(missing_ok=True)
-                else:
-                    staged.write_bytes(original)
-                    staged.replace(target)
+                for final, candidate in reversed(published_assets):
+                    final.replace(candidate)
+                if word_published:
+                    if original is None:
+                        target.unlink(missing_ok=True)
+                    else:
+                        staged.write_bytes(original)
+                        staged.replace(target)
                 if before_state is None:
                     state_path.unlink(missing_ok=True)
                 else:
