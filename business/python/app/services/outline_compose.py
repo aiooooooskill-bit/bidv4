@@ -56,7 +56,7 @@ class Template(BaseModel):
 
 class Module(BaseModel):
     under: str = Field(description='需要撰写的章节标题：成文评分项的名称，或没有下级的清单条目')
-    blocks: list[str] = Field(min_length=1, description='该章节采用的素材块标题，照抄上下文 material_blocks 中的 title，按小节顺序排列')
+    blocks: list[str] = Field(description='该章节采用的素材块标题，照抄上下文 material_blocks 中的 title，按小节顺序排列')
 
 
 def material_blocks(limit=200):

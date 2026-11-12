@@ -12,10 +12,10 @@ from ..services.outline_contract import check
 
 
 def _decode(value):
-    """Some models send an array argument as its JSON text."""
+    """Some models send an array argument as its JSON text, at times with a stray closing bracket after it."""
     if isinstance(value, str):
         try:
-            return json.loads(value)
+            return json.JSONDecoder().raw_decode(value.strip())[0]
         except json.JSONDecodeError as error:
             raise ValueError(f'参数须为数组；JSON 第 {error.lineno} 行第 {error.colno} 列语法错误') from error
     return value
