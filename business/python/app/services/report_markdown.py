@@ -77,6 +77,10 @@ def model_markdown(content,mode='analysis',documents=None):
             raw_cells=escapedSplit(lines[line-1].rstrip('\r\n'))
             if not raw_cells[0].strip():raw_cells=raw_cells[1:]
             if raw_cells and not raw_cells[-1].strip():raw_cells=raw_cells[:-1]
+            # Some writers emit extra terminal delimiters. An empty cell past
+            # the declared columns carries no value and does not shift a column.
+            while mode == 'analysis' and len(raw_cells) > len(headers) and not raw_cells[-1].strip():
+                raw_cells.pop()
             if len(raw_cells)!=len(headers):
                 errors.append(f'第{line}行「{cells[0]}」实际{len(raw_cells)}列，所在表头{len(headers)}列（'+ '、'.join(headers)+f'），请补齐对应单元格或将条款移到列结构匹配的业务表，保留条款内容')
                 continue
