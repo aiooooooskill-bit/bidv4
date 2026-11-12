@@ -27,13 +27,7 @@ scores 逐条填写评分解读中每个 S 编号归入哪个清单条目：scor
 
 清单条目写明“见附件几”时，程序自动找到对应表样。条目只写“格式见附件”“按所附格式”而没有附件号，原文又确有该表样时，填入 templates：under 是清单条目标题，start 和 end 是表样从标题到最后一行（含签署栏和填写说明）的行号。原文写格式自拟或没有表样的条目不填。
 
-## 4 素材库小节
-
-上下文 material_blocks 是公司写作素材库中已整理好的素材块，每项有 title、note 和来源文件。逐个看需要撰写的章节（落实方式为成文的评分项，以及没有下级的清单条目）：对照它的评分规则或原文要求，从 material_blocks 中挑出内容正是在回答这条要求的素材块，填入 modules，under 填该章节标题，blocks 按小节顺序列出素材块的 title，照抄原标题。程序把素材块标题作为该章节的下级小节，正文阶段据此取用素材。
-
-素材块只挂到具体要撰写的章节，不挂到包含多个章节的条目、证明材料或原格式表单。一个素材块通常只属于一个章节；与本项目任何章节都不对应的素材块不使用。material_blocks 为空或没有对应素材时不填 modules。
-
-## 5 调用和发布
+## 4 调用
 
 调用 compose_outline，例如：
 
@@ -41,10 +35,19 @@ scores 逐条填写评分解读中每个 S 编号归入哪个清单条目：scor
 {"skeleton":[{"volume":"响应文件","source":1,"start":13,"end":20}],
  "scores":[{"score":"S1","under":"实施方案"},{"score":"S2","under":"资质材料"}],
  "materials":[{"title":"营业执照复印件","under":"资质材料","kind":"证明","source":1,"start":41,"end":41}],
- "templates":[{"under":"法定代表人授权书","source":1,"start":88,"end":102}],
- "modules":[{"under":"服务方案","blocks":["服务流程","培训计划"]}]}
+ "templates":[{"under":"法定代表人授权书","source":1,"start":88,"end":102}]}
 ```
 
 行号、标题和编号取自本轮原文与解读，不照抄示例。
 
-返回 saved 为 false 时目录尚未保存：unplaced 和 missing_scores 列出没有归位的评分或材料，placeable_under 是可用的条目标题，据此补全后带上完整参数重新调用。返回 saved 为 true 时，核对 outline 中的目录层级，unplaced_modules 是没能挂上的素材块，modules_under 是可以挂素材块的章节标题；需要调整就修改参数重新调用。确认后调用 assemble_tender 发布目录，随后结束本轮。歧义、冲突或证据不足的事项在结束时向用户说明出处。
+返回 saved 为 false 时目录尚未保存：unplaced 和 missing_scores 列出没有归位的评分或材料，placeable_under 是可用的条目标题，据此补全后带上完整参数重新调用。返回 saved 为 true 时，核对 outline 中的目录层级；需要调整就修改参数重新调用。
+
+## 5 素材取舍和发布
+
+compose_outline 保存成功后，返回的 module_candidates 列出各撰写章节及程序从公司写作素材库检索出的候选素材（title 和 note）。逐个章节对照它的评分规则或原文要求取舍：候选的内容正是在回答这条要求才采用，只是字面相近、讲的是别的事情的不采用，一个章节可以一个都不采用。调用 adopt_material_blocks，choices 逐章填写 under（章节标题）和 blocks（采用的候选 title，按小节顺序），例如：
+
+```json
+{"choices":[{"under":"服务方案","blocks":["服务流程","培训计划"]},{"under":"数据对接时间","blocks":[]}]}
+```
+
+程序把采用的素材标题作为该章节的下级小节，正文阶段据此取用素材；同一素材只归先采用它的章节。没有 module_candidates 或都不采用时跳过这一步。最后调用 assemble_tender 发布目录，随后结束本轮。歧义、冲突或证据不足的事项在结束时向用户说明出处。

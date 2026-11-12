@@ -7,7 +7,7 @@ from typing import Annotated
 from pydantic import BeforeValidator
 
 from .. import runctx
-from ..services.outline_compose import Material, Module, ScorePlacement, Skeleton, Template, compose
+from ..services.outline_compose import Material, Module, ScorePlacement, Skeleton, Template, adopt, compose
 from ..services.outline_contract import check
 
 
@@ -26,10 +26,16 @@ def _items(model):
 
 
 def compose_outline(skeleton: _items(Skeleton), scores: _items(ScorePlacement) = [], materials: _items(Material) = [],
-                    modules: _items(Module) = [], templates: _items(Template) = []) -> dict:
-    """按原文位置编排本轮目录。skeleton 指出响应文件组成清单所在行，scores 指出各评分编号归入哪个清单条目，materials 补充清单之外原文要求的材料，templates 指出未注明附件号的表样所在行，modules 指出各撰写章节采用哪些素材块作为下级小节。标题、顺序、依据和表样由程序从原文复制。"""
+                    templates: _items(Template) = []) -> dict:
+    """按原文位置编排本轮目录。skeleton 指出响应文件组成清单所在行，scores 指出各评分编号归入哪个清单条目，materials 补充清单之外原文要求的材料，templates 指出未注明附件号的表样所在行。标题、顺序、依据和表样由程序从原文复制。"""
     run = runctx.current_run()
-    return compose(run.task_id, run.conversation_id, skeleton, scores, materials, modules, templates)
+    return compose(run.task_id, run.conversation_id, skeleton, scores, materials, (), templates)
+
+
+def adopt_material_blocks(choices: _items(Module)) -> dict:
+    """在已保存的目录编排上，登记各撰写章节从候选素材中采用哪些作为下级小节。choices 取自 compose_outline 返回的 module_candidates。"""
+    run = runctx.current_run()
+    return adopt(run.task_id, run.conversation_id, choices)
 
 
 def check_outline() -> dict:

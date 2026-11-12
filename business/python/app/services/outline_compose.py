@@ -58,8 +58,8 @@ class Template(BaseModel):
 
 
 class Module(BaseModel):
-    under: str = Field(description='需要撰写的章节标题：成文评分项的名称，或没有下级的清单条目')
-    blocks: list[str] = Field(description='该章节采用的素材块标题，照抄上下文 material_blocks 中的 title，按小节顺序排列')
+    under: str = Field(description='module_candidates 中的章节标题')
+    blocks: list[str] = Field(description='该章节采用的候选素材标题，照抄 candidates 中的 title，按小节顺序排列；都不采用时填空数组')
 
 
 def material_blocks(limit=200):
@@ -73,6 +73,34 @@ def material_blocks(limit=200):
         unique.setdefault(b['title'], b)
     return [{'id': b['id'], 'title': b['title'], 'note': (b.get('note') or '')[:80], 'file': files.get(b['file_id'], '')}
             for b in unique.values()]
+
+
+def _candidates(query, catalog, generic=frozenset(), limit=5):
+    """The material blocks that match a chapter's title and requirement, best first.
+
+    Full-text ranking always returns something, so a block is only offered when it shares a
+    distinctive word with the requirement: one from its title, or two from its title and note.
+    Words that most blocks carry, or that most of this tender's requirements use, single out
+    nothing and are not counted.
+    """
+    from collections import Counter
+    from .. import db
+    from ..knowledge import fts
+    expression = fts.build_match_expr(query)
+    if not expression or not catalog:
+        return []
+
+    def words(text):
+        return {word for word in fts.query_words(text) if len(word) >= 2}
+
+    described = {title: (words(title), words(title + ' ' + block['note'])) for title, block in catalog.items()}
+    spread = Counter(word for _, every in described.values() for word in every)
+    wanted = {word for word in words(query) if spread[word] <= max(1, len(catalog) // 4)} - generic
+    by_id = {block['id']: title for title, block in catalog.items()}
+    hits = db.kb_search_segments(expression, limit=60, domain='mt')
+    ranked = dict.fromkeys(by_id[hit['material_id']] for hit in hits if hit.get('material_id') in by_id)
+    return [title for title in ranked
+            if described[title][0] & wanted or len(described[title][1] & wanted) >= 2][:limit]
 
 
 def clean_title(line):
@@ -279,7 +307,7 @@ def compose(tid, session, skeleton, scores, materials, modules=(), templates=())
 
     evaluation = (artifact_store.work_dir(tid) / 'analysis/evaluation.md').read_text(encoding='utf-8')
     rows = {row['评分编号']: row for row in outline_requirements._scores(evaluation)}
-    placed, unplaced, written = set(), [], {}
+    placed, unplaced, written, requirement = set(), [], {}, {}
     first_file = next(iter(files.values()))
     listed = {item.score for item in scores}
     # On-site scores have no chapter to choose; they are registered without being asked for.
@@ -292,8 +320,8 @@ def compose(tid, session, skeleton, scores, materials, modules=(), templates=())
             continue
         if item.score in placed or row['落实方式'] == '计算':
             continue
-        evidence = [_ref(names.index(name) + 1, start, end)
-                    for name, start, end in citation_ranges(row['依据'], names, {'file': None})]
+        cited = list(citation_ranges(row['依据'], names, {'file': None}))
+        evidence = [_ref(names.index(name) + 1, start, end) for name, start, end in cited]
         title = clean_title(row['评分项']) or row['评分项']
         if row['落实方式'] == '现场':
             first_file['items'].append({'kind': '现场', 'title': title, 'evidence': evidence,
@@ -313,6 +341,9 @@ def compose(tid, session, skeleton, scores, materials, modules=(), templates=())
                      'evidence': evidence, 'applies': '评分', 'scores': [item.score], 'children': []}
             attach_score(owner, row, child)
             written.setdefault(title, child)
+            # What the chapter must answer is the scoring rule itself, as the tender words it.
+            requirement.setdefault(title, [row['评分项'], *(line for name, start, end in cited
+                                                            for line in sources[name]['lines'][start - 1:end])])
         placed.add(item.score)
     missing = [{'score': key, '评分项': row['评分项']} for key, row in rows.items()
                if row['落实方式'] != '计算' and key not in placed and all(u.get('score') != key for u in unplaced)]
@@ -335,34 +366,39 @@ def compose(tid, session, skeleton, scores, materials, modules=(), templates=())
         else:
             unplaced.append({'template': item.under, 'reason': '表样只能挂到清单中没有下级的条目'})
 
-    # Curated material blocks become the sections of the chapter that adopts them.
+    # Each written chapter is offered the few material blocks that best match its requirement;
+    # the chapter adopts some of them as its sections, and a block serves one chapter only.
     catalog = {block['title']: block for block in material_blocks()}
-    carried, unplaced_modules = {}, []
+    chapters = {title: node for title, node in {**index, **written}.items() if node['kind'] == '正文'}
+    from collections import Counter
+    from ..knowledge import fts
+    asked = {title: ' '.join([title, *requirement.get(title, [])]) for title in chapters}
+    usage = Counter(word for text in asked.values() for word in set(fts.query_words(text)))
+    generic = frozenset(word for word, count in usage.items() if count >= max(2, (len(asked) + 1) // 2))
+    offers = {title: _candidates(text, catalog, generic) for title, text in asked.items()}
+    unplaced_modules, used = [], set()
     for item in modules:
         cleaned = clean_title(item.under) or item.under.strip()
-        target = written.get(cleaned) or parent(item.under)
-        # A block is a section of one chapter that is actually written, never of a container or a form.
-        if not target or target['kind'] != '正文' and id(target) not in carried:
-            unplaced_modules.append({'under': item.under, 'reason': '素材块只能挂到需要撰写的具体章节，不能挂到包含多个章节的条目、原格式表单或证明材料'})
+        target = chapters.get(cleaned)
+        if not target:
+            unplaced_modules.append({'under': item.under, 'reason': '不是 module_candidates 中列出的章节'})
             continue
-        for key in dict.fromkeys(item.blocks):
-            block = catalog.get(key.strip())
-            if not block:
-                unplaced_modules.append({'under': item.under, 'block': key, 'reason': '素材库中没有这个块'})
-                continue
-            if id(target) not in carried:
-                carried[id(target)] = {name: target.pop(name) for name in ('scores', 'applies') if name in target}
-                target['kind'] = '章节'
-                if 'scores' in carried[id(target)]:
-                    target['applies'] = '评分'
-            if all(child['title'] != block['title'] for child in target['children']):
+        carried = None
+        for key in dict.fromkeys(name.strip() for name in item.blocks):
+            if key not in offers[cleaned]:
+                unplaced_modules.append({'under': item.under, 'block': key, 'reason': '不在该章节的候选素材内'})
+            elif key not in used:
+                if carried is None:
+                    carried = {name: target.pop(name) for name in ('scores', 'applies') if name in target}
+                    target['kind'] = '章节'
+                    if 'scores' in carried:
+                        target['applies'] = '评分'
+                used.add(key)
                 target['children'].append({
-                    'kind': '正文', 'title': block['title'], 'evidence': list(target['evidence']),
-                    **carried[id(target)],
-                    'note': f"采用素材库「{block['title']}」（{block['file']}）"})
+                    'kind': '正文', 'title': key, 'evidence': list(target['evidence']), **carried,
+                    'note': f"采用素材库「{key}」（{catalog[key]['file']}）"})
 
     placeable = list(index)
-    writable = [title for title, node in {**index, **written}.items() if node['kind'] == '正文' or id(node) in carried]
     if unplaced or missing:
         return {'ok': False, 'saved': False, 'unplaced': unplaced, 'missing_scores': missing,
                 'placeable_under': placeable,
@@ -374,7 +410,26 @@ def compose(tid, session, skeleton, scores, materials, modules=(), templates=())
     value = outline_contract._load(tid)
     draft = outline_requirements.scaffold(outline_requirements.compilation_rows(tid, value['compilation']))
     outline = [re.sub(r'\s*::.*$', '', line) for line in draft.splitlines() if line.strip() and line != '## 目录']
+    arguments = {'skeleton': [item.model_dump() for item in skeleton], 'scores': [item.model_dump() for item in scores],
+                 'materials': [item.model_dump() for item in materials],
+                 'templates': [item.model_dump() for item in templates]}
+    outline_contract._save(tid, {**value, 'compose': arguments})
+    pending = [] if modules else [
+        {'under': title, 'candidates': [{'title': name, 'note': catalog[name]['note']} for name in names]}
+        for title, names in offers.items() if names]
     return {**result, 'saved': True, 'outline': outline, 'skipped_lines': skipped,
-            **({'merged_volumes': merged, 'merged_reason': '原文没有强制要求这些册单独成文，已合成一册并各作为一个部分'} if merged else {}), 'unplaced_modules': unplaced_modules,
-            **({'modules_under': writable} if unplaced_modules else {}),
-            'next': '目录编排已保存并通过校验。核对 outline 后调用 assemble_tender 发布'}
+            **({'merged_volumes': merged, 'merged_reason': '原文没有强制要求这些册单独成文，已合成一册并各作为一个部分'} if merged else {}),
+            **({'unplaced_modules': unplaced_modules} if unplaced_modules else {}),
+            **({'module_candidates': pending,
+                'next': '目录编排已保存并通过校验。module_candidates 是各撰写章节的候选素材，逐章取舍后调用 adopt_material_blocks；都不采用则直接调用 assemble_tender 发布'}
+               if pending else {'next': '目录编排已保存并通过校验。核对 outline 后调用 assemble_tender 发布'})}
+
+
+def adopt(tid, session, choices):
+    """Re-compose the saved outline with the material blocks each chapter adopts."""
+    from . import outline_contract
+    arguments = outline_contract._load(tid).get('compose')
+    if not arguments:
+        raise ValueError('请先调用 compose_outline 编排本轮目录')
+    return compose(tid, session, arguments['skeleton'], arguments['scores'], arguments['materials'],
+                   [item for item in choices if Module.model_validate(item).blocks], arguments['templates'])

@@ -43,7 +43,6 @@ def published_compilation(tid):
 
 
 def begin(tid, action_id):
-    from . import outline_compose
     from .lot_analysis import DOCUMENTS
     from .page_flow import directory, source_selection
     task = artifact_store.task_dir(tid)
@@ -71,8 +70,7 @@ def begin(tid, action_id):
                'sources': [{'source': number, 'name': name} for number, name in enumerate(sources, 1)],
                'baseline': baseline,
                'compilation_exists': bool(compilation),
-               'delivery_checklist_path': 'work/analysis/requirements-submission.md',
-               'material_blocks': [{k: v for k, v in block.items() if k != 'id'} for block in outline_compose.material_blocks()]}
+               'delivery_checklist_path': 'work/analysis/requirements-submission.md'}
     artifact_store._atomic_write(context_path(tid), json.dumps(context, ensure_ascii=False, indent=2))
     return context
 
