@@ -12,7 +12,7 @@ import {analysisHash,evidenceSources,evidenceSourceNames,evidenceSource,evidence
 const planningFiles={'body/写作指引.md':'guide','body/关键事实与承诺.md':'promises'};
 export const chapterTools=new Set(['docx_section_create','edit_docx','docx_material_inject','docx_source_inject','docx_image_insert','docx_comment_add','docx_diagram_insert','docx_html_figure']);
 const lotTools=new Set(['lot_analysis_context','write_lot_analysis','lot_input_context','plan_lot_inputs']);
-const outlineWrites=new Set(['write_outline_compilation','assemble_tender']);
+const outlineWrites=new Set(['compose_outline','assemble_tender']);
 const mutations=new Set([...chapterTools,...outlineWrites,'run_body_writers','write_lot_analysis','write_analysis','plan_lot_inputs','save_review_report','docx_section_repartition','docx_format_rule','write','edit','build_preparation','validate_body','docx_assemble_volume','publish_artifact']);
 const pricing=/报价|价格|单价|总价|税率|税额|发票|纳税人|折扣率/;
 

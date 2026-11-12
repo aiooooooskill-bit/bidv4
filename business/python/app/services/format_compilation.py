@@ -2,11 +2,10 @@
 from __future__ import annotations
 
 from collections import Counter
-import json
 import re
 from typing import Annotated, Literal
 
-from pydantic import BeforeValidator, Field, StringConstraints
+from pydantic import Field, StringConstraints
 
 from ..markdown import list_items, markdown_text
 from ..tools.analysis_report import Strict
@@ -43,22 +42,6 @@ class FormatCompilation(Strict):
     title: Title
     files: list[FormatFile] = Field(min_length=1)
     notes: str = ''
-
-
-def _decode_tool_object(value):
-    if not isinstance(value, str):
-        return value
-    try:
-        return json.loads(value)
-    except json.JSONDecodeError as error:
-        before = value[max(0, error.pos - 55):error.pos]
-        after = value[error.pos:error.pos + 45]
-        raise ValueError(f'compilation JSON 第 {error.lineno} 行第 {error.colno} 列语法错误。'
-                         f'位置为 {before}⟦这里⟧{after}。修正附近引号或括号，保留原文、评分和材料；'
-                         '重新调用 write_outline_compilation，提交 compilation 对象') from error
-
-
-CompilationArgument = Annotated[FormatCompilation, BeforeValidator(_decode_tool_object)]
 
 
 def _matches_heading(title, raw):

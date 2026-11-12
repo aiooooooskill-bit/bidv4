@@ -1,15 +1,15 @@
-"""Submit and validate the directory in the outline stage."""
+"""Compose and validate the directory in the outline stage."""
 from __future__ import annotations
 
 from .. import runctx
-from ..services import format_compilation
-from ..services.outline_contract import check, submit
+from ..services.outline_compose import Material, ScorePlacement, Skeleton, compose
+from ..services.outline_contract import check
 
 
-def write_outline_compilation(compilation: format_compilation.CompilationArgument) -> dict:
-    """提交本轮目录的文件、章节、材料、评分及原文引用。程序生成编号并核对目录结构。"""
+def compose_outline(skeleton: list[Skeleton], scores: list[ScorePlacement] = [], materials: list[Material] = []) -> dict:
+    """按原文位置编排本轮目录。skeleton 指出响应文件组成清单所在行，scores 指出各评分编号归入哪个清单条目，materials 补充清单之外原文要求的材料。标题、顺序、依据和表样由程序从原文复制。"""
     run = runctx.current_run()
-    return submit(run.task_id, run.conversation_id, compilation)
+    return compose(run.task_id, run.conversation_id, skeleton, scores, materials)
 
 
 def check_outline() -> dict:

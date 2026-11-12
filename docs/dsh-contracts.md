@@ -12,7 +12,7 @@
 - 文件预设显式依赖`attachments`与`llm`，保证官方`read_image`注册；OCR只允许该工具，使用父级provider/model。原图片转写提示、PDF分页和转换文件契约保留。
 - 主会话与原有子任务均位于宿主当前配置的官方会话存储；聊天附件复用宿主配置的`DSH_HOME/attachments/v1`，不建立第二个私有附件库；业务输出位于各项目`work`。fs默认完整访问，业务工具落盘仍按项目/章节契约。
 - 业务数据根目录为安装树旁的独立 `ooo-bidpliot-data/`，插件内 `data/` 只是符号链接或 junction 入口，Node 通过 `data_root` 传给 Python `DATA_DIR`。项目文件在 `data/workspace/<task_id>/`，共享公司资料与素材在 `workspace/knowledge/`、`workspace/materials/`，用户 Word 版式在 `data/templates/`，内置版式及技能位于安装目录的 `business/python/app/`。主会话、页面动作与目录／正文子任务共用 `taskPathContext` 生成的任务、全局工作区和技能绝对路径；普通文件工具使用绝对路径，DOCX 等业务参数按各自相对路径契约传入，详见 [文件路径约定](../business/python/app/skills/_shared/path-conventions.md)。
-- 格式解读用 `write_analysis` 或 `write_lot_analysis` 保存带出处的原文要求。目录阶段读取已完成的解读和招标原文，调用 `write_outline_compilation` 提交编排，再调用 `assemble_tender` 发布。目录提交和发布绑定当轮来源及解读版本，解读完成状态独立记录。
+- 格式解读用 `write_analysis` 或 `write_lot_analysis` 保存带出处的原文要求。目录阶段读取已完成的解读和招标原文，调用 `compose_outline` 按原文位置编排，再调用 `assemble_tender` 发布。目录提交和发布绑定当轮来源及解读版本，解读完成状态独立记录。
 - 本地子Agent失败时，插件读取公开`localAgent`终态日志补足结果中缺失的诊断；目录/正文、OCR及知识整理均保留具体原因。
 - 页面状态投影为`running/needs_input/completed/failed/stopped`。具体选项按session_id、call_ids与结构化batches对账；单阶段停止请求同时校验 session_id/action_id，全流程停止校验 workflow_id，整批验证后提交官方`userQuestions.answer`。结束轮次却缺少阶段必需文件按失败展示。
 - 解读与审查原文使用本轮来源清单的整数 `source`。`read_source(source, offset, limit)` 按真实清单解析路径，嵌套调用官方 `read`，原样保留其内容、行号元信息、权限、取消和上下文。模型不重新抄写长中文文件名；不使用模糊路径匹配。

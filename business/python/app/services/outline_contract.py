@@ -179,7 +179,7 @@ def status(tid, action_id):
             raise ValueError('当前目录执行已变化')
         if (value.get('published') or {}).get('action_id') != action_id:
             raise ValueError('目录编排已通过校验，请调用 assemble_tender 发布' if value.get('compilation')
-                             else '请调用 write_outline_compilation 提交本轮目录编排')
+                             else '请调用 compose_outline 编排本轮目录')
         from .page_flow import directory
         current = directory(tid)
         if not current:
