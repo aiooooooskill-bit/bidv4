@@ -47,6 +47,31 @@ class Material(BaseModel):
     end: int = Field(ge=1, description='提出该要求的原文结束行号')
 
 
+class Template(BaseModel):
+    under: str = Field(description='采用该表样的清单条目标题')
+    source: int = Field(default=1, ge=1, description='来源编号，d1 填 1')
+    start: int = Field(ge=1, description='表样标题所在行号')
+    end: int = Field(ge=1, description='表样最后一行（含签署栏和填写说明）的行号')
+
+
+class Module(BaseModel):
+    under: str = Field(description='需要撰写的章节标题：成文评分项的名称，或没有下级的清单条目')
+    blocks: list[str] = Field(min_length=1, description='该章节采用的素材块标题，照抄上下文 material_blocks 中的 title，按小节顺序排列')
+
+
+def material_blocks(limit=200):
+    """The writing-material blocks the user curated, most used first: the closed set modules are chosen from."""
+    from .. import db
+    files = {f['id']: f['file_name'] for f in db.mt_list_files()}
+    blocks = sorted(db.mt_list_blocks(), key=lambda b: -(b.get('use_count') or 0))[:limit]
+    # Blocks are chosen by title, so a repeated title keeps its most used block.
+    unique = {}
+    for b in blocks:
+        unique.setdefault(b['title'], b)
+    return [{'id': b['id'], 'title': b['title'], 'note': (b.get('note') or '')[:80], 'file': files.get(b['file_id'], '')}
+            for b in unique.values()]
+
+
 def clean_title(line):
     """A listed part's title: no list marker, numbering, trailing notes or punctuation."""
     from ..tools.directory_direct import strip_title_number
@@ -59,7 +84,18 @@ def clean_title(line):
     text = strip_title_number(text)
     if text.endswith(('：', ':')) and _LEAD_IN.search(text):
         return ''
+    head = re.split('[：:]', text, maxsplit=1)[0].strip()
+    if len(head) >= 2 and head not in ('其他', '其它'):
+        text = head
     return _TAIL.sub('', text.rstrip('：:')).strip()
+
+
+def _lead_part(raw):
+    """The part a lead-in sentence opens, as in “本项目技术文件由以下资料组成：”."""
+    from ..tools.directory_direct import strip_title_number
+    text = strip_title_number(_MARKER.sub('', raw).strip())
+    found = re.match(r'(?:本项目)?(.{2,20}?)由以下', text)
+    return found[1].strip() if found and text.endswith(('：', ':')) else ''
 
 
 def _style(raw):
@@ -103,7 +139,7 @@ def _ref(source, start, end=None):
     return f'd{source}L{start}' + (f'-L{end}' if end and end != start else '')
 
 
-def compose(tid, session, skeleton, scores, materials):
+def compose(tid, session, skeleton, scores, materials, modules=(), templates=()):
     from ..tools.validate_analysis import citation_ranges
     from . import lot_analysis, outline_contract, outline_requirements
 
@@ -111,6 +147,8 @@ def compose(tid, session, skeleton, scores, materials):
     skeleton = [Skeleton.model_validate(item) for item in skeleton]
     scores = [ScorePlacement.model_validate(item) for item in scores]
     materials = [Material.model_validate(item) for item in materials]
+    modules = [Module.model_validate(item) for item in modules]
+    templates = [Template.model_validate(item) for item in templates]
     sources = lot_analysis.sources(tid)
     names = list(sources)
     texts = [sources[name]['lines'] for name in names]
@@ -131,19 +169,26 @@ def compose(tid, session, skeleton, scores, materials):
         file = files.setdefault(part.volume.strip(), {'evidence': [], 'items': []})
         file['evidence'].append(_ref(part.source, part.start, part.end))
         top = file['items']
-        if part.part.strip():
-            name = part.part.strip()
+
+        def open_part(name, reference):
             group = next((item for item in file['items'] if item['kind'] == '部分' and item['title'] == name), None)
             if not group:
                 group = {'kind': '部分', 'title': name, 'evidence': [], 'children': []}
                 file['items'].append(group)
                 index.setdefault(name, group)
-            group['evidence'].append(_ref(part.source, part.start, part.end))
-            top = group['children']
+            if reference not in group['evidence']:
+                group['evidence'].append(reference)
+            return group['children']
+
+        if part.part.strip():
+            top = open_part(part.part.strip(), _ref(part.source, part.start, part.end))
         styles, owner = [], None
         for number in range(part.start, part.end + 1):
             raw = text[number - 1]
             title = clean_title(raw)
+            if not title and _lead_part(raw):
+                top, styles, owner = open_part(_lead_part(raw), _ref(part.source, number)), [], None
+                continue
             if not title or title in index:
                 if raw.strip():
                     skipped.append(f'L{number} {raw.strip()[:40]}')
@@ -207,8 +252,12 @@ def compose(tid, session, skeleton, scores, materials):
 
     evaluation = (artifact_store.work_dir(tid) / 'analysis/evaluation.md').read_text(encoding='utf-8')
     rows = {row['评分编号']: row for row in outline_requirements._scores(evaluation)}
-    placed, unplaced = set(), []
+    placed, unplaced, written = set(), [], {}
     first_file = next(iter(files.values()))
+    listed = {item.score for item in scores}
+    # On-site scores have no chapter to choose; they are registered without being asked for.
+    scores = [*scores, *(ScorePlacement(score=key, under='') for key, row in rows.items()
+                         if row['落实方式'] == '现场' and key not in listed)]
     for item in scores:
         row = rows.get(item.score)
         if not row:
@@ -233,8 +282,10 @@ def compose(tid, session, skeleton, scores, materials):
             owner.setdefault('scores', []).append(item.score)
             owner['note'] = '、'.join(owner['scores']) + ' 在本表内分别响应'
         else:
-            attach_score(owner, row, {'kind': '正文' if row['落实方式'] == '成文' else '证明', 'title': title,
-                                      'evidence': evidence, 'applies': '评分', 'scores': [item.score]})
+            child = {'kind': '正文' if row['落实方式'] == '成文' else '证明', 'title': title,
+                     'evidence': evidence, 'applies': '评分', 'scores': [item.score], 'children': []}
+            attach_score(owner, row, child)
+            written.setdefault(title, child)
         placed.add(item.score)
     missing = [{'score': key, '评分项': row['评分项']} for key, row in rows.items()
                if row['落实方式'] != '计算' and key not in placed and all(u.get('score') != key for u in unplaced)]
@@ -249,7 +300,42 @@ def compose(tid, session, skeleton, scores, materials):
             attach(owner, {'kind': item.kind, 'title': title,
                            'evidence': [_ref(item.source, item.start, item.end)]})
 
+    for item in templates:
+        lines(item.source, item.start, item.end)
+        owner = parent(item.under)
+        if owner and owner['kind'] in ('正文', '格式件') and not owner['children'] and item.end >= item.start:
+            owner.update(kind='格式件', template=[_ref(item.source, item.start, item.end)])
+        else:
+            unplaced.append({'template': item.under, 'reason': '表样只能挂到清单中没有下级的条目'})
+
+    # Curated material blocks become the sections of the chapter that adopts them.
+    catalog = {block['title']: block for block in material_blocks()}
+    carried, unplaced_modules = {}, []
+    for item in modules:
+        cleaned = clean_title(item.under) or item.under.strip()
+        target = written.get(cleaned) or parent(item.under)
+        # A block is a section of one chapter that is actually written, never of a container or a form.
+        if not target or target['kind'] != '正文' and id(target) not in carried:
+            unplaced_modules.append({'under': item.under, 'reason': '素材块只能挂到需要撰写的具体章节，不能挂到包含多个章节的条目、原格式表单或证明材料'})
+            continue
+        for key in dict.fromkeys(item.blocks):
+            block = catalog.get(key.strip())
+            if not block:
+                unplaced_modules.append({'under': item.under, 'block': key, 'reason': '素材库中没有这个块'})
+                continue
+            if id(target) not in carried:
+                carried[id(target)] = {name: target.pop(name) for name in ('scores', 'applies') if name in target}
+                target['kind'] = '章节'
+                if 'scores' in carried[id(target)]:
+                    target['applies'] = '评分'
+            if all(child['title'] != block['title'] for child in target['children']):
+                target['children'].append({
+                    'kind': '正文', 'title': block['title'], 'evidence': list(target['evidence']),
+                    **carried[id(target)],
+                    'note': f"采用素材库「{block['title']}」（{block['file']}）"})
+
     placeable = list(index)
+    writable = [title for title, node in {**index, **written}.items() if node['kind'] == '正文' or id(node) in carried]
     if unplaced or missing:
         return {'ok': False, 'saved': False, 'unplaced': unplaced, 'missing_scores': missing,
                 'placeable_under': placeable,
@@ -261,5 +347,6 @@ def compose(tid, session, skeleton, scores, materials):
     value = outline_contract._load(tid)
     draft = outline_requirements.scaffold(outline_requirements.compilation_rows(tid, value['compilation']))
     outline = [re.sub(r'\s*::.*$', '', line) for line in draft.splitlines() if line.strip() and line != '## 目录']
-    return {**result, 'saved': True, 'outline': outline, 'skipped_lines': skipped,
+    return {**result, 'saved': True, 'outline': outline, 'skipped_lines': skipped, 'unplaced_modules': unplaced_modules,
+            **({'modules_under': writable} if unplaced_modules else {}),
             'next': '目录编排已保存并通过校验。核对 outline 后调用 assemble_tender 发布'}

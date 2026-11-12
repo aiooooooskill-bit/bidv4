@@ -50,6 +50,8 @@ def _matches_heading(title, raw):
     cells = escapedSplit(raw) if raw.lstrip().startswith('|') else [raw]
     for cell in cells:
         literal = markdown_text(re.sub(r'^\s*(?:[-+*]|#{1,6})\s+', '', cell)).strip()
+        # A ticked checklist entry is titled by the text after its box.
+        literal = re.sub(r'^[【\[]\s*[√✓☑xX]\s*[】\]]\s*', '', literal)
         for text in (literal, strip_title_number(literal)):
             for candidate in (text, text.lstrip('《「【')):
                 if candidate.startswith(title):
