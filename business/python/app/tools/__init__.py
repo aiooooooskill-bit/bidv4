@@ -14,6 +14,7 @@ from .validate_analysis import validate_analysis
 from .validate_body import validate_body
 from .web_fetch import fetch_url
 from .outline import adopt_material_blocks, check_outline, compose_outline
+from .guide import guide_candidates, plan_guide
 from .body_repartition import docx_section_repartition
 from .document_format import docx_format_rule
 from .lot_candidates import identify_lots
@@ -22,6 +23,7 @@ from .lot_inputs import lot_input_context, plan_lot_inputs
 TOOLS_OUTLINE = [check_outline, compose_outline, adopt_material_blocks]
 TOOLS = [read_company_asset, build_preparation, assemble_tender,  publish_artifact, read_artifact, search_company_assets, search_references, check_name_residue, check_pipeline_state, validate_analysis, validate_body, update_task_progress, fetch_url, list_templates, docx_section_create, docx_section_read, docx_material_inject, docx_source_inject, docx_image_insert, docx_comment_add, docx_diagram_insert, docx_html_figure, edit_docx, docx_assemble_volume]
 TOOLS += TOOLS_OUTLINE
+TOOLS += [guide_candidates, plan_guide]
 TOOLS += [docx_section_repartition]
 TOOLS += [docx_format_rule]
 TOOLS += [identify_lots]
