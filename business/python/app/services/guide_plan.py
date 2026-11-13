@@ -28,7 +28,9 @@ def _cell(value):
 
 def _sections(tid):
     """Each body section with what the directory already settles and what is left to choose."""
+    from collections import Counter
     from ..knowledge.search import search_assets
+    from ..knowledge.types import type_name
     from ..tools import body_contract
     from ..tools.validate_analysis import citation_ranges
     from . import bidder, build_state, outline_compose, outline_requirements
@@ -39,6 +41,9 @@ def _sections(tid):
     templates = outline_requirements.templates(requirements)
     sources = [path.name for path in artifact_store.sources_dir(tid).iterdir() if path.is_file()]
     blocks = {block['title']: block for block in outline_compose.material_blocks()}
+
+    originals = [item for item in db.kb_list_items() if item['company_id'] == company]
+    titles = Counter(item['title'] for item in originals)
     parsed = {}
 
     def source_text(evidence):
@@ -72,10 +77,13 @@ def _sections(tid):
         elif kind in ('证明', '财报') or section['delivery'] == '模板或附件填充':
             entry['need'] = '公司原件'
             year = section['accounting_year']
+            # Candidates are the originals the library's own search ranks for this section, named
+            # by the title and type their owner gave them; which of them fits is the model's call.
             found = dict.fromkeys(hit['item_id'] for hit in search_assets(title, company_id=company, limit=8))
             for item in filter(None, map(db.kb_get_item, found)):
                 if item['company_id'] == company and (not year or writing_plan.asset_years(item) == {year}):
-                    entry['candidates'].setdefault(item['file_name'], item)
+                    name = item['title'] if titles[item['title']] == 1 else f"{item['title']}（{item['file_name']}）"
+                    entry['candidates'][name] = {**item, 'note': type_name(item.get('doc_type'))}
         elif row.get('说明', '').startswith('采用素材库') and title in blocks:
             entry['rows'] = _block_rows(base, blocks[title])
         else:
@@ -133,7 +141,7 @@ def plan(tid, session, choices):
     chosen = {}
     for choice in map(Choice.model_validate, choices):
         chosen.setdefault(normalize_work_path(choice.section).removeprefix('work/'), []).extend(choice.materials)
-    rows, ignored = [], []
+    rows, ignored, used = [], [], set()
     entries = _sections(tid)
     known = {entry['section'] for entry in entries}
     ignored += [{'section': path, 'reason': '不是当前待写章节'} for path in chosen if path not in known]
@@ -152,7 +160,13 @@ def plan(tid, session, choices):
         elif entry['need'] == '公司原件':
             rows += [{**entry['base'], '用途': '原件证明', '材料': item['id'], '采用范围': '整件'} for item in picked]
         else:
-            for block in picked:
+            fresh = [block for block in picked if block['id'] not in used]
+            used.update(block['id'] for block in fresh)
+            ignored += [{'section': entry['section'], 'material': block['title'], 'reason': '该素材已被前面的章节采用'}
+                        for block in picked if block not in fresh]
+            if not fresh:
+                rows += _gap(entry)
+            for block in fresh:
                 rows += _block_rows(entry['base'], block)
     header = '| ' + ' | '.join(writing_plan.COLUMNS) + ' |\n|' + '---|' * len(writing_plan.COLUMNS)
     content = '# 写作指引\n\n## 逐章选材计划\n\n' + header + '\n' + '\n'.join(
@@ -164,5 +178,7 @@ def plan(tid, session, choices):
     draft = artifact_store.work_dir(tid) / 'body/.guide-drafts' / (record['action_id'] + '.md')
     artifact_store._atomic_write(draft, content)
     message = build_state.submit_guide_candidate(tid, session, record['action_id'])
+    # The saved guide is the only copy; a leftover draft would be mistaken for a pending candidate.
+    draft.unlink(missing_ok=True)
     return {'saved': message.startswith('[校验通过]'), 'message': message, 'ignored': ignored,
             'gaps': [f"{row['章节路径']}：{row['缺口']}" for row in rows if row['缺口'] != '—']}
