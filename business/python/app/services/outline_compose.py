@@ -153,19 +153,18 @@ def _headings(text):
     return list(walk(outline_with_lines(text)))
 
 
-def _template(raw, title, headings, skip):
-    """The form the tender itself points to: its cited annex, else a heading with the same title."""
-    from ..tools.directory_direct import strip_title_number
+def _template(raw, headings, skip):
+    """The form the tender itself points to by its annex number.
+
+    A heading that merely repeats the entry's title is not taken for its form: such a line is
+    often part of another form's text. Forms without an annex number are pointed at by the model.
+    """
     outside = [h for h in headings if not skip[0] <= h['start_line'] <= skip[1]]
     for label in _ANNEX.findall(raw):
         label = re.sub(r'\s', '', label)
         for heading in outside:
             if re.match(re.escape(label) + r'(?![一二三四五六七八九十百\d])', re.sub(r'\s', '', heading['标题'])):
                 return heading['start_line'], heading['end_line']
-    for heading in outside:
-        name = re.sub(r'^附件\s*[一二三四五六七八九十百\d]*\s*[：:、.]?\s*', '', heading['标题'])
-        if _core(clean_title(strip_title_number(name))) == _core(title) and heading['end_line'] > heading['start_line']:
-            return heading['start_line'], heading['end_line']
     return None
 
 
@@ -253,7 +252,7 @@ def compose(tid, session, skeleton, scores, materials, modules=(), templates=())
             elif title == '目录':
                 item['kind'] = '目录页'
             else:
-                found = _template(raw, title, headings, (part.start, part.end))
+                found = _template(raw, headings, (part.start, part.end))
                 if found:
                     item.update(kind='格式件', template=[_ref(part.source, *found)])
                 elif re.search('复印件|扫描件|影印件', raw):

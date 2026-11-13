@@ -24,6 +24,9 @@ def parse(content):
             errors.append(f'L{line} {cells[1] or "未指定用途"} 缺少 {"、".join(empty)}，无值请写“—”')
             continue
         row = dict(zip(COLUMNS, cells), line=line)
+        # Search results cite a material as kb:<id>… or mt:<file>:b:<block>; the plan keeps the bare ID.
+        row['材料'] = re.sub(r'^(?:kb:(kb_[^:\s]+)(?::\S*)?|mt:[^:\s]+:b:(blk_[^:\s]+))$',
+                           lambda found: found[1] or found[2], row['材料'].strip())
         if row['用途'] in ('格式件', '报价批注') and re.fullmatch(r'L[1-9]\d*', row['采用范围']):
             row['采用范围'] += '-' + row['采用范围']
         result.append(row)
