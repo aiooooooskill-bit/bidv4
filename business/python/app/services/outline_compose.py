@@ -44,10 +44,10 @@ class ScorePlacement(BaseModel):
 class Material(BaseModel):
     title: str = Field(min_length=1, description='原文要求提交的材料名称')
     under: str = Field(description='所属清单条目的标题')
-    kind: Literal['证明', '正文'] = Field(description='已有证照、合同、报表等填证明；需要撰写的填正文')
+    kind: Literal['证明', '正文', '格式件'] = Field(description='已有证照、合同、报表等填证明；招标文件给出了该材料的格式（声明、承诺函、确认函、表格等）填格式件；其余需要撰写的填正文')
     source: int = Field(default=1, ge=1, description='来源编号，d1 填 1')
-    start: int = Field(ge=1, description='提出该要求的原文起始行号')
-    end: int = Field(ge=1, description='提出该要求的原文结束行号')
+    start: int = Field(ge=1, description='提出该要求的原文起始行号；格式件填该格式标题所在行号')
+    end: int = Field(ge=1, description='提出该要求的原文结束行号；格式件填该格式最后一行（含签署栏和填写说明）的行号')
 
 
 class Template(BaseModel):
@@ -354,8 +354,9 @@ def compose(tid, session, skeleton, scores, materials, modules=(), templates=())
         if not owner or owner['kind'] == '格式件':
             unplaced.append({'material': title, 'reason': '所属条目不在清单内或已是原格式表单'})
         elif all(child['title'] != title for child in owner['children']):
-            attach(owner, {'kind': item.kind, 'title': title,
-                           'evidence': [_ref(item.source, item.start, item.end)]})
+            reference = _ref(item.source, item.start, item.end)
+            attach(owner, {'kind': item.kind, 'title': title, 'evidence': [reference],
+                           **({'template': [reference]} if item.kind == '格式件' else {})})
 
     for item in templates:
         lines(item.source, item.start, item.end)

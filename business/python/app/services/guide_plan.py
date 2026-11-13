@@ -70,8 +70,15 @@ def _sections(tid):
                               '材料': 'sources/' + cited[0] if cited else '—',
                               '采用范围': f'L{cited[1]}-L{cited[2]}' if cited else '—'}]
         elif kind == '格式件' and cited:
-            entry['rows'] = [{**base, '用途': '格式件', '材料': 'sources/' + cited[0],
-                              '采用范围': f'L{cited[1]}-L{cited[2]}', '必要适配': '只填已确认的投标主体和授权信息'}]
+            scope = f'L{cited[1]}-L{cited[2]}'
+            try:
+                writing_plan.template_range(tid, cited[0], scope, section['evidence'])
+                entry['rows'] = [{**base, '用途': '格式件', '材料': 'sources/' + cited[0], '采用范围': scope,
+                                  '必要适配': '只填已确认的投标主体和授权信息'}]
+            except ValueError as error:
+                # The range was pointed at in the outline; a guide cannot repair it, so it is named as a gap.
+                entry['rows'] = [{**base, '用途': '格式件', '材料': '—', '采用范围': '—',
+                                  '缺口': f'原文格式范围 {scope} 需核对：{error}'}]
         elif title == '封面':
             entry['rows'] = [{**base, '用途': '排版', '材料': '—', '采用范围': '—'}]
         elif kind in ('证明', '财报') or section['delivery'] == '模板或附件填充':
@@ -138,6 +145,9 @@ def plan(tid, session, choices):
     from . import build_state, source_evidence
 
     record = source_evidence.active(tid, session, kinds=('guide', 'body', 'build'))
+    if record['kind'] != 'guide' and build_state.snapshot(tid)['build_preparation']['guide'] == 'ready':
+        # Sections are written against the saved guide; re-planning under them would orphan that work.
+        return {'saved': False, 'message': '写作指引已就绪并用于本轮制作，直接复用，不重新选材'}
     chosen = {}
     for choice in map(Choice.model_validate, choices):
         chosen.setdefault(normalize_work_path(choice.section).removeprefix('work/'), []).extend(choice.materials)
