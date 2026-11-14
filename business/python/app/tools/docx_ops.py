@@ -120,10 +120,11 @@ def _dest_path(task_id: str, rel: str, *, must_exist: bool) -> tuple[Path, str]:
     body_root = root / 'body'
     if not is_within(p, body_root):
         raise ValueError('路径越界（docx 正文只允许落在任务 work/body/ 目录下）')
-    if must_exist and (not p.is_file()):
-        raise ValueError(f'文件不存在：work/{rel}（先用 docx_section_create 创建）')
     from ..services.section_write import destination
-    return (destination(p), relative_work_path(task_id, p))
+    target = destination(p)
+    if must_exist and not target.is_file():
+        raise ValueError(f'文件不存在：work/{rel}（先用 docx_section_create 创建）')
+    return (target, relative_work_path(task_id, p))
 
 def _rotate_restore_point(dst: Path) -> None:
     """旧文件入恢复点栈（<文件名>.restorepoints/NNNN.bak、留 RESTORE_KEEP 个轮换
@@ -194,6 +195,19 @@ def original_usage(doc) -> dict:
             result[key] = value
     return result
 
+_VML_IMAGE = '{urn:schemas-microsoft-com:vml}imagedata'
+_VML_TITLE = '{urn:schemas-microsoft-com:office:office}title'
+_OLE_OBJECT = '{urn:schemas-microsoft-com:office:office}OLEObject'
+
+
+def _image_refs(element):
+    for node in element.iter(qn('a:blip'), _VML_IMAGE):
+        # Word can emit an empty imagedata child on vector shapes with no picture.
+        if node.tag == _VML_IMAGE and set(node.attrib) <= {_VML_TITLE}:
+            continue
+        yield node, qn('r:embed') if node.tag == qn('a:blip') else qn('r:id')
+
+
 def content_receipt(doc, elements, *, exact_text=False, path=None):
     """记录实际嵌入元素及有序图片摘要，不保存原文或另建账本。"""
     import posixpath
@@ -205,9 +219,7 @@ def content_receipt(doc, elements, *, exact_text=False, path=None):
             roots.append(copy)
     paragraphs = [p for root in roots for p in root.iter(qn('w:p'))]
     tables = sum(1 for root in roots for _ in root.iter(qn('w:tbl')))
-    rids = [node.get(qn('r:embed')) if node.tag == qn('a:blip') else node.get(qn('r:id'))
-            for root in roots for node in root.iter()
-            if node.tag in (qn('a:blip'), '{urn:schemas-microsoft-com:vml}imagedata')]
+    rids = [node.get(attribute) for root in roots for node, attribute in _image_refs(root)]
     if any(not rid for rid in rids):
         raise ValueError('采用内容有外链图片，须嵌入实际图片后再校验')
     images = []
@@ -719,12 +731,10 @@ def view_lines(doc: Document) -> list[str]:
 def _migrate_images(src_doc: Document, dst_doc: Document, element) -> int:
     """把元素引用的源文档图片登记进目标文档并改写引用（按内容去重、partname 自动避让）。"""
     moved = 0
-    image_refs = [(e, qn('r:embed')) for e in element.iter(qn('a:blip'))]
-    image_refs += [(e, qn('r:id')) for e in element.iter('{urn:schemas-microsoft-com:vml}imagedata')]
-    for blip, attribute in image_refs:
+    for blip, attribute in _image_refs(element):
         rid = blip.get(attribute)
         if not rid:
-            continue
+            raise ValueError('采用内容有外链图片或缺失嵌入关系，须提供实际图片')
         try:
             image_part = src_doc.part.related_parts[rid]
             blob = image_part.blob
@@ -749,7 +759,7 @@ def _migrate_images(src_doc: Document, dst_doc: Document, element) -> int:
             if not relation.is_external:
                 raise ValueError('尚不能可靠合并内部部件超链接，请先核查原正文')
             hyperlink.set(qn('r:id'), dst_doc.part.relate_to(relation.target_ref, relation.reltype, is_external=True))
-    for embedded in element.iter('{urn:schemas-microsoft-com:office:office}OLEObject'):
+    for embedded in element.iter(_OLE_OBJECT):
         rid = embedded.get(qn('r:id'))
         relation = src_doc.part.rels.get(rid)
         if relation is None or relation.is_external or relation.target_part.rels:
@@ -762,30 +772,40 @@ def _migrate_images(src_doc: Document, dst_doc: Document, element) -> int:
 
 
 def complete_word_elements(src, indices):
-    """Use the same supported copy surface in preflight and actual injection."""
+    """Prepare detached body blocks for both preflight and injection."""
     children = list(src.element.body)
+    bookmark_tags = (qn('w:bookmarkStart'), qn('w:bookmarkEnd'))
+    internal_bookmarks = {node.get(qn('w:id')) for node in src.element.body.iter(bookmark_tags[0])
+                          if (node.get(qn('w:name')) or '').startswith(('_', 'OLE_LINK'))}
+    heading_ids = _heading_style_ids(src)
     selected = []
-    embedded = '{urn:schemas-microsoft-com:office:office}OLEObject'
-    vml_image = '{urn:schemas-microsoft-com:vml}imagedata'
     for index in indices:
         if index < 0 or index >= len(children):
             raise ValueError('原件元素定位已变化，请重新核对选材范围')
         el = children[index]
-        if el.tag == qn('w:sectPr'):
+        if el.tag == qn('w:sectPr') or (el.tag in bookmark_tags and el.get(qn('w:id')) in internal_bookmarks):
             continue
         if el.tag not in (qn('w:p'), qn('w:tbl')):
             raise ValueError(f'原件第 {index + 1} 个元素含尚不支持完整复制的对象：{el.tag.split("}")[-1]}')
+        el = deepcopy(el)
+        _strip_inner_sectpr(el)
+        for marker in list(el.iter(*bookmark_tags)):
+            if marker.get(qn('w:id')) in internal_bookmarks:
+                marker.getparent().remove(marker)
+        _strip_copy_residue(el, heading_ids)
+        if any(not node.get(attribute) for node, attribute in _image_refs(el)):
+            raise ValueError(f'原件第 {index + 1} 个元素含外链图片或缺失嵌入关系')
         for item in el.iter():
             for name, rid in item.attrib.items():
                 if not name.startswith(qn('r:id').split('}')[0] + '}'):
                     continue
                 relation = src.part.rels.get(rid)
                 image = (item.tag == qn('a:blip') and name == qn('r:embed')
-                         or item.tag == vml_image and name == qn('r:id'))
+                         or item.tag == _VML_IMAGE and name == qn('r:id'))
                 supported = relation is not None and (
                     (image and not relation.is_external and relation.reltype == RT.IMAGE)
                     or (item.tag == qn('w:hyperlink') and name == qn('r:id') and relation.is_external)
-                    or (item.tag == embedded and name == qn('r:id') and not relation.is_external
+                    or (item.tag == _OLE_OBJECT and name == qn('r:id') and not relation.is_external
                         and not relation.target_part.rels))
                 if not supported:
                     raise ValueError(f'原件第 {index + 1} 个元素含无法完整复制的依赖：{item.tag.split("}")[-1]} {rid}')
@@ -1781,11 +1801,7 @@ def docx_material_inject(block_id: str, dest: BodyDocxPath, chapter: str='') -> 
         sect = dst_doc.element.body.find(qn('w:sectPr'))
         n_para = n_tbl = n_img = 0
         copied: list = []
-        src_heading_ids = _heading_style_ids(src)
-        for el in elements:
-            new_el = deepcopy(el)
-            _strip_inner_sectpr(new_el)
-            _strip_copy_residue(new_el, src_heading_ids)
+        for new_el in elements:
             if new_el.tag == qn('w:p') and body_style_id:
                 _ensure_body_style(new_el, body_style_id)
             n_img += _migrate_images(src, dst_doc, new_el)
@@ -1794,7 +1810,7 @@ def docx_material_inject(block_id: str, dest: BodyDocxPath, chapter: str='') -> 
             else:
                 dst_doc.element.body.append(new_el)
             copied.append(new_el)
-            if el.tag.split('}')[-1] == 'tbl':
+            if new_el.tag == qn('w:tbl'):
                 n_tbl += 1
             else:
                 n_para += 1
@@ -1802,6 +1818,7 @@ def docx_material_inject(block_id: str, dest: BodyDocxPath, chapter: str='') -> 
             return '[注入失败] 映射区间内没有可注入的段落/表格元素'
         n_style, style_remap = _merge_missing_styles(src, dst_doc, copied)
         n_num = _merge_missing_numbering(src, dst_doc, copied, style_id_remap=style_remap)
+        _merge_missing_comments(src, dst_doc, copied)
         ref = b['id'] + ':' + ','.join(f'L{lo}-L{hi}' for lo, hi in ranges)
         if sha256_file(src_path) != source_hash:
             return '[注入失败] 素材原件在复制期间已变化，未保存；请核对当前选材'
@@ -1888,18 +1905,14 @@ def docx_source_inject(source: str, dest: BodyDocxPath, lines: str='') -> str:
         sect = dst_doc.element.body.find(qn('w:sectPr'))
         n_para = n_tbl = n_img = 0
         copied: list = []
-        src_heading_ids = _heading_style_ids(src)
-        for el in elements:
-            new_el = deepcopy(el)
-            _strip_inner_sectpr(new_el)
-            _strip_copy_residue(new_el, src_heading_ids)
+        for new_el in elements:
             n_img += _migrate_images(src, dst_doc, new_el)
             if sect is not None:
                 sect.addprevious(new_el)
             else:
                 dst_doc.element.body.append(new_el)
             copied.append(new_el)
-            if el.tag.split('}')[-1] == 'tbl':
+            if new_el.tag == qn('w:tbl'):
                 n_tbl += 1
             else:
                 n_para += 1
@@ -1907,6 +1920,7 @@ def docx_source_inject(source: str, dest: BodyDocxPath, lines: str='') -> str:
             return '[注入失败] 区间内没有可拷贝的段落/表格元素'
         n_style, style_remap = _merge_missing_styles(src, dst_doc, copied)
         n_num = _merge_missing_numbering(src, dst_doc, copied, style_id_remap=style_remap)
+        _merge_missing_comments(src, dst_doc, copied)
         if sha256_file(src_path) != source_hash:
             return '[注入失败] 格式原件在复制期间已变化，未保存；请核对当前选材'
         _set_document_variable(dst_doc, _ORIGINAL_VAR_PREFIX + 'source:' + name + ':' + scope,
@@ -1972,17 +1986,9 @@ def _insert_original_docx(doc, src: Path, after: str):
     original = Document(str(src))
     copied = []
     images = 0
-    heading_ids = _heading_style_ids(original)
-    for element in original.element.body:
-        if element.tag == qn('w:sectPr'):
-            continue
-        new = deepcopy(element)
-        _strip_inner_sectpr(new)
-        _strip_copy_residue(new, heading_ids)
+    for new in complete_word_elements(original, range(len(original.element.body))):
         images += _migrate_images(original, doc, new)
         copied.append(new)
-    if not copied:
-        return '[插图失败] Word 原件没有正文内容', '', '', []
     err, where = _place_after_anchor(doc, copied[0], after, '[插图失败]')
     if err:
         return err, '', '', []
@@ -2061,6 +2067,15 @@ def docx_image_insert(dest: BodyDocxPath, image: str, after: str='', page: int=1
     original_key = asset['id'] if asset else material['id'] if material else 'source:' + src.name + ':整件' if source_whole else None
     if asset and not any(r['材料'] == asset['id'] and r['用途'] == '原件证明' for r in planned):
         return '[插图失败] 本节指引没有选择该公司原件，请由主代理纠正选材后再注入'
+    from ..services import bidder, build_state, delivery_materials
+    proofs = delivery_materials.proof_rules(build_state.section_deliverables(task_id).get(rel, {}))
+    if proofs and not asset:
+        return '[插图失败] 本节须插入选材台账核准的公司原件'
+    if proofs:
+        bidder_state = bidder.require_confirmed(task_id)
+        for proof in proofs:
+            if issue := delivery_materials.mismatch(item, proof, bidder_state):
+                return '[插图失败] ' + issue
     if material and not any((b := db.mt_get_block(r['材料'])) and b['file_id'] == material['id']
                             for r in planned if r['材料'].startswith('blk_')):
         return '[插图失败] 本节指引没有选择该素材原件'
@@ -3066,7 +3081,10 @@ def docx_assemble_volume() -> str:
     numberer_scheme = str(content.get('numbering') or '').strip() or 'decimal'
     wroot = work_dir(task_id).resolve()
     from ..services.build_state import read as read_build_state
-    section_titles = read_build_state(task_id).get('section_titles', {})
+    recorded = read_build_state(task_id)
+    if recorded.get('returned_materials'):
+        return '[合册失败] 以下章节仍有已退回的选材，请先重选并重新校验：' + '、'.join(sorted(recorded['returned_materials']))
+    section_titles = recorded.get('section_titles', {})
     from ..services import document_format, document_pagination
     format_rules = document_format.rules(task_id)
     consumed: set[str] = set()
@@ -3077,15 +3095,18 @@ def docx_assemble_volume() -> str:
     published_volumes = {'body/' + body_contract.VOLUME_PREFIX + body_contract.volume_key(row['display_name']) + '.docx'
                          for row in db.list_artifact_index(task_id=task_id) if row['kind'] == 'tender.volume'}
     unassigned = {p.relative_to(wroot).as_posix() for p in (wroot / 'body').rglob('*.docx')} - known_body_paths - volume_rels - published_volumes
-    pending = set(read_build_state(task_id).get('pending_sections', {})) & known_body_paths
-    if pending:
-        return '[合册失败] 以下章节写入后尚未校验：' + '、'.join(sorted(pending)) + '；请对每章调用 validate_body，然后重新合册。'
+    pending = set(recorded.get('pending_sections', {})) & known_body_paths
     from ..services import build_state, writing_plan
     from ..parse.docx_text import load_text_document
+    sections = build_state.sections(task_id)
+    checklists = {section['path'] for section in sections if section.get('generated_checklist')}
+    pending -= checklists
+    if pending:
+        return '[合册失败] 以下章节写入后尚未校验：' + '、'.join(sorted(pending)) + '；请对每章调用 validate_body，然后重新合册。'
     plan_errors = build_state.guide_reference_issues(task_id, (wroot / 'body/写作指引.md').read_text(encoding='utf-8'))
-    for section in build_state.sections(task_id):
+    for section in sections:
         path = wroot / section['path']
-        if path.is_file():
+        if path.is_file() and section['path'] not in checklists:
             plan_errors.extend(section['path'] + '：' + issue for issue in
                                writing_plan.adoption_issues(task_id, section['path'], load_text_document(path)[0], path))
     if plan_errors:
@@ -3118,8 +3139,9 @@ def docx_assemble_volume() -> str:
         self_volumed: list[str] = []
         placeholders: list[str] = []
         toc_entries: list[tuple[str, str, int]] = []
+        checklist_anchors = []
+        included = []
         toc_anchor = None
-        recorded = read_build_state(task_id)
         owned_paths = set(recorded.get('sections', {})) | set(recorded.get('pending_sections', {}))
         for idx, (depth, title, is_container, mode, node) in enumerate(nodes):
             if idx == 1:
@@ -3133,6 +3155,8 @@ def docx_assemble_volume() -> str:
                                               vol if multi else '', snapshot)
                 continue
             node_path = 'body/' + (vol_dir + '/' if vol_dir else '') + body_contract.sanitize_name(body_contract.section_identity(node)) + '.docx'
+            if mode == '待核验' and node_path not in known_body_paths:
+                continue
             if id(node) in empty_ids and node_path not in owned_paths and not (wroot / node_path).is_file():
                 suppressed.append(title)
                 continue
@@ -3141,7 +3165,7 @@ def docx_assemble_volume() -> str:
             stem = body_contract.sanitize_name(body_contract.section_identity(node))
             rel_src = f'body/{vol_dir}/{stem}.docx' if vol_dir else f'body/{stem}.docx'
             h = None
-            if not is_container and mode in body_contract.NON_PROSE_DELIVERY and not (wroot / rel_src).is_file():
+            if rel_src not in checklists and not is_container and mode in body_contract.NON_PROSE_DELIVERY and not (wroot / rel_src).is_file():
                 unfilled.append((title, depth))
                 if not is_cover:
                     toc_entries.append(('', f'{title}（另附）', depth))
@@ -3152,6 +3176,10 @@ def docx_assemble_volume() -> str:
                 toc_entries.append((prefix, title, depth))
                 if depth == 1:
                     h.paragraph_format.page_break_before = True
+            if rel_src in checklists:
+                checklist_anchors.append((h._p, rel_src, title))
+                consumed.add(rel_src)
+                continue
             if is_container and not (wroot / rel_src).is_file() and rel_src not in known_body_paths:
                 continue
             src_path = wroot / rel_src
@@ -3246,6 +3274,10 @@ def docx_assemble_volume() -> str:
                     if h is not None and h._p not in comment_elements:
                         comment_elements.insert(0, h._p)
             n_comment += _merge_missing_comments(src, out, comment_elements)
+            has_content = expected_copy['tables'] or expected_copy['images'] or any(
+                _accepted_text(p).strip() for element in children for p in element.iter(qn('w:p')))
+            if h is not None and has_content:
+                included.append([prefix, title])
             merged += 1
         if merged == 0:
             notes: list[str] = []
@@ -3261,6 +3293,15 @@ def docx_assemble_volume() -> str:
         if toc_anchor is None:
             reports.append(f'{vol}：缺少封面成稿，未产出整本')
             continue
+        generated = []
+        for anchor, rel_src, title in checklist_anchors:
+            header = ['章节编号', '实际并入的响应文件内容']
+            table = _add_data_table(out, header, included)
+            anchor.addnext(table._tbl)
+            checklist = _new_document()
+            checklist.add_heading(title, 1)
+            _add_data_table(checklist, header, included)
+            generated.append((rel_src, checklist))
         document_format.compact_heading_stacks(out)
         toc_start,toc_rows = _insert_mechanical_toc(out,toc_anchor,toc_entries)
         document_pagination.configure_sections(out,toc_start,format_rules)
@@ -3282,10 +3323,17 @@ def docx_assemble_volume() -> str:
             from ..services.export_validation import document_digest
             if document_digest(dst) != pagination['export_verification']['document_digest']:
                 raise ValueError('最终合册与已校验Word不一致，未发布')
+            for rel_src, checklist in generated:
+                checklist_path = wroot / rel_src
+                checklist_path.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_save(checklist, checklist_path)
+                build_state.record_section(task_id, rel_src)
             dst.with_suffix('.pagination.json').write_text(json.dumps(pagination,ensure_ascii=False,indent=2))
             reports.append(f'{vol}：已生成标题编号及页脚')
             from ..services import build_state
             blockers = build_state.volume_blockers(task_id, vol)
+            if not (missing or unfilled or self_volumed or dup_content or unassigned):
+                build_state.record_assembly(task_id, doc, dst)
             # 部分或待校验的合册留在工作区，不能覆盖旧发布包及发布印记。
             if blockers:
                 pub_line = f'{vol}：整册未就绪，草稿已保存，未发布：' + '；'.join(blockers)

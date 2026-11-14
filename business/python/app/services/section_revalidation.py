@@ -14,7 +14,7 @@ def _admission(tid, session, path, *, inspecting=False):
         return None
     record = json.loads(latest.read_text())
     kinds = ('body', 'revise', 'build') if inspecting else ('revise',)
-    selected = path in record.get('section_paths', []) or (inspecting and record.get('kind') == 'build' and session == record.get('session_id'))
+    selected = path in record.get('section_paths', []) or (inspecting and record.get('kind') == 'build' and (session == record.get('session_id') or path in build_state.read(tid).get('reselect_sections', {})))
     if (record.get('kind') not in kinds or record.get('stopped_at')
             or (record.get('outcome') or {}).get('state') in ('completed', 'failed', 'stopped')
             or not selected):

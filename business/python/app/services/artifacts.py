@@ -112,10 +112,11 @@ async def update_artifact_content(aid: str, body: ContentUpdate):
         new_seq = row['content_seq'] + 1
         updated_at = _now()
         if row['kind'] == 'tender.directory':
-            from . import directory_edits, outline_requirements, page_flow
+            from . import directory_edits, outline_contract, outline_requirements, page_flow
             try:
                 requirements = outline_requirements.read(row['task_id'])
                 outline_requirements.check(row['task_id'], body.content['response_documents'], rows=requirements)
+                outline_contract.check_deliverables(row['task_id'], body.content, requirements)
                 if body.content.get('delivery_checklist') != outline_requirements.delivery_checklist(requirements):
                     raise ValueError('请核对递交解读和目录编排后重新生成目录')
             except ValueError as error:

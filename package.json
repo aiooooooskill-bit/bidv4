@@ -1,6 +1,6 @@
 {
   "name": "ooo-bidpliot",
-  "version": "0.1.16",
+  "version": "0.1.17",
   "private": true,
   "type": "module",
   "description": "招投标工作台：AI + 招投标平台。",
@@ -58,39 +58,41 @@
     "remark-gfm": "4.0.1",
     "remark-parse": "11.0.0",
     "unified": "11.0.5",
-    "semver": "7.8.5",
-    "@deepseek-ai/dsh-tool-executor-native": "0.2.2-rc.1"
+    "semver": "7.8.5"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.1.0",
     "@deepseek-ai/cordis-plugin-loader": "1.1.0",
-    "@deepseek-ai/dsh": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-client-locale": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-client-ui-layout": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-compaction-basic": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-compaction-tool-result-pruner": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-llm": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-persona": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-scope": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-skill-filesystem": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-subagent": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-subagent-spawn-in-process": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-tool-ask-user": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-tool-fs": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-tool-fs-search": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-tool-skill": "0.2.2-rc.1",
+    "@deepseek-ai/dsh": "0.2.2-rc.2",
+    "@deepseek-ai/dsh-client-locale": "0.2.2-rc.2",
+    "@deepseek-ai/dsh-client-ui-layout": "0.2.2-rc.2",
+    "@deepseek-ai/dsh-compaction-basic": "0.2.2-rc.2",
+    "@deepseek-ai/dsh-compaction-tool-result-pruner": "0.2.2-rc.2",
+    "@deepseek-ai/dsh-llm": "0.2.2-rc.2",
+    "@deepseek-ai/dsh-persona": "0.2.2-rc.2",
+    "@deepseek-ai/dsh-scope": "0.2.2-rc.2",
+    "@deepseek-ai/dsh-skill-filesystem": "0.2.2-rc.2",
+    "@deepseek-ai/dsh-subagent": "0.2.2-rc.2",
+    "@deepseek-ai/dsh-subagent-spawn-in-process": "0.2.2-rc.2",
+    "@deepseek-ai/dsh-tool-ask-user": "0.2.2-rc.2",
+    "@deepseek-ai/dsh-tool-fs": "0.2.2-rc.2",
+    "@deepseek-ai/dsh-tool-fs-search": "0.2.2-rc.2",
+    "@deepseek-ai/dsh-tool-skill": "0.2.2-rc.2",
     "@types/react": "18.3.12",
     "@types/react-dom": "18.3.1",
     "esbuild": "0.28.2",
     "react": "18.3.1",
     "react-dom": "18.3.1",
     "typescript": "5.7.2",
-    "@deepseek-ai/dsh-compaction": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-tools": "0.2.2-rc.1"
+    "@deepseek-ai/dsh-compaction": "0.2.2-rc.2",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.2",
+    "@deepseek-ai/dsh-agent-preset": "0.2.2-rc.2",
+    "@deepseek-ai/dsh-tool-executor-native": "0.2.2-rc.2",
+    "@deepseek-ai/dsh-client-ui-workspace": "0.2.2-rc.2"
   },
   "engines": {
     "node": ">=24.9.0",
-    "dsh": ">=0.2.2-rc.1 <0.2.3-0"
+    "dsh": ">=0.2.2-rc.2 <0.2.3-0"
   },
   "overrides": {
     "mermaid": {
@@ -101,25 +103,28 @@
   "peerDependencies": {
     "@deepseek-ai/cordis": "4.1.0",
     "@deepseek-ai/cordis-plugin-loader": "1.1.0",
-    "@deepseek-ai/dsh": ">=0.2.2-rc.1 <0.2.3-0",
-    "@deepseek-ai/dsh-client-locale": ">=0.2.2-rc.1 <0.2.3-0",
-    "@deepseek-ai/dsh-client-ui-layout": ">=0.2.2-rc.1 <0.2.3-0",
-    "@deepseek-ai/dsh-compaction-basic": ">=0.2.2-rc.1 <0.2.3-0",
-    "@deepseek-ai/dsh-compaction-tool-result-pruner": ">=0.2.2-rc.1 <0.2.3-0",
-    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.1 <0.2.3-0",
-    "@deepseek-ai/dsh-persona": ">=0.2.2-rc.1 <0.2.3-0",
-    "@deepseek-ai/dsh-scope": ">=0.2.2-rc.1 <0.2.3-0",
-    "@deepseek-ai/dsh-skill-filesystem": ">=0.2.2-rc.1 <0.2.3-0",
-    "@deepseek-ai/dsh-subagent": ">=0.2.2-rc.1 <0.2.3-0",
-    "@deepseek-ai/dsh-subagent-spawn-in-process": ">=0.2.2-rc.1 <0.2.3-0",
-    "@deepseek-ai/dsh-tool-ask-user": ">=0.2.2-rc.1 <0.2.3-0",
-    "@deepseek-ai/dsh-tool-fs": ">=0.2.2-rc.1 <0.2.3-0",
-    "@deepseek-ai/dsh-tool-fs-search": ">=0.2.2-rc.1 <0.2.3-0",
-    "@deepseek-ai/dsh-tool-skill": ">=0.2.2-rc.1 <0.2.3-0",
+    "@deepseek-ai/dsh": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-client-locale": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-client-ui-layout": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-compaction-basic": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-compaction-tool-result-pruner": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-persona": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-scope": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-skill-filesystem": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-subagent": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-subagent-spawn-in-process": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-tool-ask-user": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-tool-fs": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-tool-fs-search": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-tool-skill": ">=0.2.2-rc.2 <0.2.3-0",
     "react": "18.3.1",
     "react-dom": "18.3.1",
-    "@deepseek-ai/dsh-compaction": ">=0.2.2-rc.1 <0.2.3-0",
-    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.1 <0.2.3-0"
+    "@deepseek-ai/dsh-compaction": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-agent-preset": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-tool-executor-native": ">=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-client-ui-workspace": ">=0.2.2-rc.2 <0.2.3-0"
   },
   "files": [
     "cordis.patch.yml",
@@ -128,7 +133,10 @@
     "server",
     "shared",
     "src",
-    "scripts",
+    "scripts/build.mjs",
+    "scripts/delivery.mjs",
+    "scripts/doctor.mjs",
+    "scripts/prepare.mjs",
     "tsconfig.json",
     "business/LICENSE",
     "business/python/runner.py",
@@ -220,6 +228,15 @@
       "optional": true
     },
     "@deepseek-ai/dsh-tools": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-agent-preset": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-tool-executor-native": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-ui-workspace": {
       "optional": true
     }
   }

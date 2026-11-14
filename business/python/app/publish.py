@@ -67,18 +67,25 @@ def publish_artifact(
 
     name = (display_name or "").strip() or c.default_display_name
     source = source or {}
-    if contract_key == 'tender.directory/tender-response-docs@1' and source.get('skill') in ('tender-outline', 'direct'):
-        from .services.outline_contract import require_publish
-        try:
-            require_publish(task_id, content)
-        except ValueError as e:
-            raise PublishError(str(e)) from e
-    content_text = json.dumps(content, ensure_ascii=False, indent=2)
-
     # 写锁（不可见 plumbing，宿主在 artifact_store）：串行化发布落盘，防并发首建
     # 产生重复成果；编辑保存/恢复端点写同一包时也持同一把锁。不做任何
     # 用户可见的互斥——覆盖策略遵循文件夹语义。
     with artifact_store.write_lock():
+        outline_publication = None
+        if contract_key == 'tender.directory/tender-response-docs@1':
+            from .services import outline_contract
+            try:
+                outline_publication = outline_contract.publication(task_id, content)
+            except ValueError as e:
+                raise PublishError(str(e)) from e
+            content = {**content, 'deliverables_version': outline_publication[1]['version']}
+        content_text = json.dumps(content, ensure_ascii=False, indent=2)
+
+        def complete(meta):
+            if outline_publication is not None:
+                outline_contract.record_publication(task_id, *outline_publication)
+            return meta
+
         existing = None
         if c.cardinality == "task-single":
             found = db.find_artifact_index(
@@ -98,7 +105,7 @@ def publish_artifact(
             prev = artifact_store.read_content_resolved(aid, existing)
             if prev == content_text and name == existing["display_name"]:
                 logger.info("artifact 内容未变跳过发布 %s (%s)", aid, contract_key)
-                return {**(artifact_store.read_meta(aid, existing) or {}), "_unchanged": True}
+                return complete({**(artifact_store.read_meta(aid, existing) or {}), "_unchanged": True})
             # 发布即覆盖（文件夹语义）：被覆盖的当前内容先留恢复点，用户可一键恢复上一版
             if prev is not None:
                 artifact_store.save_restore_point(aid, existing, existing["content_seq"], prev)
@@ -116,7 +123,7 @@ def publish_artifact(
             # 呈现信号（产出即开）：内容有变的真实更新才声明——上面的短路分支
             # （内容未变）直接 return，不会走到这里，语义与 artifact.created 一致
 
-            return artifact_store.read_meta(aid, existing) or {}
+            return complete(artifact_store.read_meta(aid, existing) or {})
 
         aid = artifact_store.new_artifact_id()
         meta = {
@@ -156,7 +163,7 @@ def publish_artifact(
         )
         logger.info("artifact 发布 %s (%s)", aid, contract_key)
 
-        return meta
+        return complete(meta)
 
 
 # ---------- 文件型产物（tender.volume：docx 本体进包，content.json 只存机器元信息） ----------

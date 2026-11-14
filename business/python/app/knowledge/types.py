@@ -51,6 +51,11 @@ _TYPES = [
         ["营业执照", "三证"],
     ),
     KbDocType(
+        "credit_record", "信用中国查询证明",
+        ["doc_date"],
+        ["信用中国", "信用记录查询", "信用信息查询"],
+    ),
+    KbDocType(
         "qualification_certificate", "资质 / 体系证书",
         ["valid_from", "valid_until"],
         ["证书", "资质", "ISO", "CMMI", "认证", "许可证"],

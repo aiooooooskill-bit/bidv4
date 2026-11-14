@@ -9,12 +9,18 @@ export function subtaskRole(agent){
  return role&&Object.hasOwn(subtaskProfiles,role)?role:undefined;
 }
 
-// DSH 0.2.1 owns each accepted activation independently of its admission signal.
+// The host owns each accepted activation independently of its admission signal.
 // A turn cancellation must explicitly dispose that exact activation and join it.
 export async function startSubtask(ctx,{parent,signal,role,prompt,label,childId}){
  signal.throwIfAborted();
  if(role!==undefined&&!Object.hasOwn(subtaskProfiles,role))throw new Error('未知招投标子任务角色：'+role);
- const run=await ctx.subagents.startActivation({provider:role===undefined?'spawn':'ooo-bidpliot-'+role,request:{parent,prompt,maxDepth:ctx.subagents.resolveMaxDepth(),...(role===undefined?{}:{agentPreset:'ooo-bidpliot'})},signal,label,delivery:'caller',...(childId===undefined?{}:{childId})});
+ const run=await ctx.subagents.startActivation({
+  provider:role===undefined?'spawn':'ooo-bidpliot-'+role,
+  parent,prompt,signal,label,delivery:'caller',
+  maxDepth:ctx.subagents.resolveMaxDepth(),
+  ...(role===undefined?{}:{agentPreset:'ooo-bidpliot'}),
+  ...(childId===undefined?{}:{childId}),
+ });
  let disposing;
  const disposeOnce=()=>disposing??=(async()=>{await run.dispose()})();
  const abort=()=>{void disposeOnce().catch(()=>{})};

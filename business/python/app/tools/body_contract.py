@@ -126,6 +126,8 @@ def body_nodes(content: dict, root, owned_paths=()) -> list[tuple[str, str, str]
             title = section_identity(node)
             path = 'body/' + prefix + sanitize_name(title) + '.docx'
             mode = body_delivery(node, content)
+            if mode == '待核验' and not (path in owned_paths or (root / path).is_file()):
+                continue
             # 普通正文标签常由叶子沿用；增加子项不代表另写一份父正文。
             own_body = mode == '模板或附件填充'
             if title and (not node.get('children') or own_body or path in owned_paths or (root / path).is_file()):

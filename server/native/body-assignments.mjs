@@ -23,7 +23,9 @@ export async function reserveBodyAssignment(ctx,tid,childId,parentId,sectionPath
  const record=JSON.parse(await readFile(join(dataRoot,'actions',tid,'latest.json'),'utf8'));
  if(record.session_id!==parentId||record.stopped_at||!['body','revise','build'].includes(record.kind))throw new BusinessError(409,'正文派发必须属于当前制作主线程');
  const paths=[...new Set(sectionPaths)];
- if(!paths.length||paths.some(path=>!record.section_paths.includes(path)))throw new BusinessError(409,'写手章节必须属于本次明确选定的制作范围');
+ const outside=paths.filter(path=>!record.section_paths.includes(path));
+ const reselect=record.kind==='build'&&outside.length?(await business(ctx,'state',{task_id:tid},{signal})).body_sections.filter(s=>s.reselect).map(s=>s.path):[];
+ if(!paths.length||outside.some(path=>!reselect.includes(path)))throw new BusinessError(409,'写手章节必须属于本次明确选定的制作范围');
  // Reserve synchronously before disk I/O. The durable record also protects cold resume.
  const keys=paths.map(path=>tid+':'+record.action_id+':'+path);
  if(keys.some(key=>pending.has(key)))throw new BusinessError(409,'所派章节已有写手正在处理，请等待该任务完成');

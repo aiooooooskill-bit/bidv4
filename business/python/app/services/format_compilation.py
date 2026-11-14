@@ -10,7 +10,7 @@ from pydantic import Field, StringConstraints
 from ..markdown import list_items, markdown_text
 from ..tools.analysis_report import Strict
 from ..tools.directory_direct import strip_title_number
-from . import lot_analysis, outline_requirements, source_evidence
+from . import lot_analysis, outline_reconciliation, outline_requirements, source_evidence
 from .errors import BusinessError
 
 Reference = Annotated[str, StringConstraints(pattern='^' + source_evidence.LINE_REFERENCE + '$')]
@@ -28,6 +28,7 @@ class FormatItem(Strict):
     years: list[Annotated[int, Field(ge=1900, le=2099)]] | Literal['待确认'] = Field(default_factory=list)
     template: list[Reference] = Field(default_factory=list, description='原表样从标题到最后一行的全部原文区间。由程序生成模板行。')
     note: str = ''
+    obligations: list[outline_reconciliation.ID] = Field(default_factory=list)
 
 
 class FormatFile(Strict):
@@ -35,6 +36,7 @@ class FormatFile(Strict):
     evidence: list[Reference] = Field(min_length=1)
     order: Annotated[str, StringConstraints(pattern=r'^d[1-9]\d*L[1-9]\d*-L[1-9]\d*$')] | None = Field(
         description='原文明确给出完整一级目录清单时，填写从第一个标题到最后一个标题的原文范围。没有这种清单则填 null。')
+    obligations: list[outline_reconciliation.ID] = Field(default_factory=list)
     items: list[FormatItem] = Field(min_length=1, description='该册的一级标题，按招标原文顺序排列。')
 
 
@@ -52,7 +54,9 @@ def _matches_heading(title, raw):
         literal = markdown_text(re.sub(r'^\s*(?:[-+*]|#{1,6})\s+', '', cell)).strip()
         # A ticked checklist entry is titled by the text after its box.
         literal = re.sub(r'^[【\[]\s*[√✓☑xX]\s*[】\]]\s*', '', literal)
-        for text in (literal, strip_title_number(literal)):
+        unnumbered = strip_title_number(literal)
+        form = re.sub(r'^格式[一二三四五六七八九十百\d]+[、.：:]?\s+', '', unnumbered)
+        for text in (literal, unnumbered, form):
             for candidate in (text, text.lstrip('《「【')):
                 if candidate.startswith(title):
                     tail = candidate[len(title):].lstrip()
@@ -64,7 +68,8 @@ def _matches_heading(title, raw):
 def report(tid, submission):
     plan = FormatCompilation.model_validate(submission)
     sources = list(lot_analysis.sources(tid).values())
-    columns = outline_requirements.COLUMNS[:-1] + (outline_requirements.SOURCE_HEADING,)
+    columns = outline_requirements.COLUMNS[:-1] + (outline_requirements.SOURCE_HEADING,
+        outline_reconciliation.COLUMN, outline_reconciliation.ANCHOR_COLUMN)
     rows, errors = [], []
     counts = Counter()
     source_order = {}
@@ -99,13 +104,14 @@ def report(tid, submission):
             errors.append(f'{label}是{kind}，不能含 children。需要保留子项时使用章节')
         years = item.years if isinstance(item.years, str) else '、'.join(map(str, item.years))
         cells = [key, kind, title, '—' if kind == '现场' else location, item.applies, years or '—',
-                 '、'.join(item.scores) or '—', item.note or '—', '是' if item.ordered_at else '—']
+                 '、'.join(item.scores) or '—', item.note or '—', '是' if item.ordered_at else '—',
+                 '、'.join(item.obligations) or '—', f'{source}:{line}' if item.ordered_at else '—']
         rows.append({'cells': [cell.replace('|', r'\|') for cell in cells],
                      'evidence_ids': list(dict.fromkeys(evidence))})
         if item.template:
             counts['T'] += 1
             rows.append({'cells': [f'T{counts["T"]}', '模板', title.replace('|', r'\|') + '原格式', key,
-                                  item.applies, '—', '—', '—', '—'],
+                                  item.applies, '—', '—', '—', '—', '—', '—'],
                          'evidence_ids': list(dict.fromkeys(item.template))})
         for child in item.children:
             add(child, key, parent_path + ' / ' + item.title)
@@ -130,7 +136,8 @@ def report(tid, submission):
                         if [item.ordered_at for item in file.items if item.kind != '现场'] != expected:
                             errors.append(f'「{file.title}」的一级 items 须逐项绑定原文目录行：' + '、'.join(expected)
                                           + '。新增材料归已有标题的 children')
-        rows.append({'cells': [key, '文件', file.title.replace('|', r'\|'), '—', '必交', '—', '—', '—', '—'],
+        rows.append({'cells': [key, '文件', file.title.replace('|', r'\|'), '—', '必交', '—', '—', '—', '—',
+                               '、'.join(file.obligations) or '—', '—'],
                      'evidence_ids': list(dict.fromkeys([*file.evidence, *([file.order] if file.order else [])]))})
         for item in file.items:
             add(item, key, file.title)

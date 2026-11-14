@@ -6,7 +6,7 @@ import {spawn} from 'node:child_process';
 import {pythonExecutable} from './platform.mjs';
 import {resolveDataDirectory} from './data-location.mjs';
 
-const requiredFiles=['package.json','package-lock.json','cordis.patch.yml','server/agent.mjs','server/data-location.mjs','server/native/roles.json','business/python/runner.py','business/python/pyproject.toml','business/python/uv.lock','business/python/app/resources/tender_base_template.docx','dist/client.js','dist/renderer/figureRenderer.js','dist/pdfjs/pdf.worker.min.mjs'];
+const requiredFiles=['package.json','cordis.patch.yml','server/agent.mjs','server/data-location.mjs','server/native/roles.json','business/python/runner.py','business/python/pyproject.toml','business/python/uv.lock','business/python/app/resources/tender_base_template.docx','dist/client.js','dist/renderer/figureRenderer.js','dist/pdfjs/pdf.worker.min.mjs'];
 const assetDirectories=['dist/pdfjs/cmaps','dist/pdfjs/standard_fonts','dist/pdfjs/wasm'];
 const skills=['document-parse','tender-analysis','tender-outline','tender-body','tender-qa','humanizer-zh','tender-review'];
 export async function probePython(directory){

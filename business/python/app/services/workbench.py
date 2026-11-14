@@ -275,7 +275,7 @@ async def write_content(body: WorkbenchWrite):
         submitted = for_task(body.task_id, 'analysis', submitted)
         from .outline_requirements import check_analysis_table
         try:
-            check_analysis_table(target.stem, submitted)
+            check_analysis_table(target.stem, submitted, body.task_id)
         except ValueError as error:
             raise BusinessError(422, str(error)) from error
     if target.parent == (root / 'analysis').resolve():

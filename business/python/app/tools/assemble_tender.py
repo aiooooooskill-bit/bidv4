@@ -77,7 +77,7 @@ def assemble_tender() -> str:
         task_id = ctx.task_id if ctx else None
         if not task_id:
             return '[组装失败] 缺少任务上下文'
-        from ..services.outline_contract import _load, _validated, record_publication
+        from ..services.outline_contract import _load, _validated
         from ..services.outline_requirements import compilation_rows, delivery_checklist, scaffold
         from ..services.source_evidence import active
         out_root = work_dir(task_id)
@@ -100,7 +100,6 @@ def assemble_tender() -> str:
         manifest = publish.publish_artifact(CONTRACT_KEY, content, display_name=None,
             source={'skill':'tender-outline', 'thread_id':ctx.conversation_id, 'run_id':ctx.run_id},
             task_id=task_id, conversation_id=ctx.conversation_id)
-        record_publication(task_id, value, draft)
         options_path.unlink(missing_ok=True)
         return '[组装发布成功] 投标目录（' + manifest['artifact_id'] + '）：目录已发布，后续按当前成果读取。'
     except (publish.PublishError, ValidationError, ValueError, OSError) as error:

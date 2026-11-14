@@ -212,7 +212,7 @@ def _validate_body_global(body_dir: Path) -> str:
     errors = []
     for section in build_state.sections(ctx.task_id):
         path = work_dir(ctx.task_id) / section['path']
-        if not path.is_relative_to(body_dir):
+        if section.get('generated_checklist') or not path.is_relative_to(body_dir):
             continue
         if not path.is_file():
             errors.append(section['path'] + ' 尚未产出')
@@ -225,7 +225,7 @@ def _validate_body_global(body_dir: Path) -> str:
 def validate_body(section: str, block_ids: list[str] | None=None) -> str:
     """机器校验正文产物：逐章选材计划、实际原件/整章完整性及节间查重。
 
-    指引写入后检查目录覆盖、材料、范围及年度；失败时可传 section="body/写作指引.md" 重试。写完一节
+    可传 section="body/写作指引.md" 核对已保存指引的目录覆盖、材料、范围及年度；选材用 plan_guide 提交。写完一节
     正文后传该节路径与使用计划选用的素材块 id
     （docx 节按接受全部修订后的终稿视角校验，docx_comment_add 落的待办批注清点进
     收尾点名、内联占位判不过；定位段落为 P 段号、表格行为 T 行号）；

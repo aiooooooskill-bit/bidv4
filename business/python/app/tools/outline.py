@@ -9,8 +9,9 @@ from typing import Annotated
 from pydantic import BeforeValidator
 
 from .. import runctx
-from ..services.outline_compose import Material, Module, ScorePlacement, Skeleton, Template, adopt, compose
-from ..services.outline_contract import check
+from ..services.outline_compose import ChapterNote, Material, ObligationPlacement, ScorePlacement, compose
+from ..services.outline_contract import check, register_deliverables
+from ..services.outline_reconciliation import Deliverable
 
 
 _spilled = contextvars.ContextVar('outline_spilled_arguments', default=None)
@@ -44,19 +45,22 @@ def _items(model):
     return Annotated[list[model], BeforeValidator(_decode)]
 
 
-def compose_outline(skeleton: _items(Skeleton), scores: _items(ScorePlacement) = [], materials: _items(Material) = [],
-                    templates: _items(Template) = []) -> dict:
-    """按原文位置编排本轮目录。skeleton 指出响应文件组成清单所在行，scores 指出各评分编号归入哪个清单条目，materials 补充清单之外原文要求的材料，templates 指出未注明附件号的表样所在行。标题、顺序、依据和表样由程序从原文复制。"""
+def write_source_deliverables(items: _items(Deliverable)) -> dict:
+    """补充原文交付项及其归属。传空数组即可登记已核验的成文文件、必交项和原表样，返回全量 O 编号。"""
+    run = runctx.current_run()
+    _spilled.set(None)
+    return {'items': register_deliverables(run.task_id, run.conversation_id, items)}
+
+
+def compose_outline(scores: _items(ScorePlacement) = [], materials: _items(Material) = [],
+                    obligations: _items(ObligationPlacement) = [],
+                    notes: _items(ChapterNote) = []) -> dict:
+    """程序从格式解读生成原文目录，自动绑定同名同据的台账项及表样。scores 提供评分短标题与业务父章，materials 补业务父章，obligations 为未自动定位的交付项指定完整目录路径，notes 填节点概述。"""
     spilled, run = _spilled.get() or {}, runctx.current_run()
     _spilled.set(None)
-    return compose(run.task_id, run.conversation_id, skeleton, scores or spilled.get('scores', []),
-                   materials or spilled.get('materials', []), (), templates or spilled.get('templates', []))
-
-
-def adopt_material_blocks(choices: _items(Module)) -> dict:
-    """在已保存的目录编排上，登记各撰写章节从候选素材中采用哪些作为下级小节。choices 取自 compose_outline 返回的 module_candidates。"""
-    run = runctx.current_run()
-    return adopt(run.task_id, run.conversation_id, choices)
+    return compose(run.task_id, run.conversation_id, scores or spilled.get('scores', []),
+                   materials or spilled.get('materials', []),
+                   obligations or spilled.get('obligations', []), notes or spilled.get('notes', []))
 
 
 def check_outline() -> dict:

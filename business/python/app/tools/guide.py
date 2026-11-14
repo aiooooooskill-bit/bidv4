@@ -12,6 +12,12 @@ def guide_candidates() -> dict:
 
 
 def plan_guide(choices: _items(guide_plan.Choice)) -> dict:
-    """按各章节采用的候选生成并保存写作指引。choices 只填 guide_candidates 中列有 candidates 的章节；用途、依据、范围、年度和缺口由程序填写。"""
+    """只提交采用的候选，未选的章节登记缺口。已有指引时只接受已退回章节的重选。用途、依据、范围、年度和缺口由程序填写。"""
     run = runctx.current_run()
     return guide_plan.plan(run.task_id, run.conversation_id, choices)
+
+
+def return_guide_material(section: str, material: str, reason: str) -> dict:
+    """发现选材与要求错配时，退回具体章节与已选 kb_/blk_ ID，写明错配原因。Word 预检或原件注入失败应报告错误。"""
+    run = runctx.current_run()
+    return guide_plan.return_material(run.task_id, run.conversation_id, section, material, reason)

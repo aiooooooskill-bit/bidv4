@@ -9,7 +9,7 @@ from ..markdown import iter_tables
 from ..knowledge import materials_lib
 
 COLUMNS = ('章节路径', '用途', '招标依据', '材料', '采用范围', '要求年度', '必要适配', '缺口')
-PURPOSES = {'原件证明', '事实填空', '技术整章', '格式件', '报价批注', '排版', '用户授权撰写'}
+PURPOSES = {'原件证明', '事实填空', '技术整章', '格式件', '报价批注', '排版', '用户授权撰写', '资料清单'}
 
 
 def parse(content):
@@ -118,7 +118,7 @@ def template_range(tid, name, scope, basis):
 
 
 def issues(tid, content, *, preflight=True):
-    from . import bidder, build_state, page_flow
+    from . import bidder, build_state, page_flow, delivery_materials
     from ..tools import body_contract
     from ..tools.docx_ops import _source_element_lines, complete_word_elements, word_range_indices
     from docx import Document
@@ -133,7 +133,8 @@ def issues(tid, content, *, preflight=True):
         return ['当前没有可对应的正文目录，不能保存写作指引']
     from .errors import BusinessError
     try:
-        company_id = bidder.require_confirmed(tid)['company_id']
+        bidder_state = bidder.require_confirmed(tid)
+        company_id = bidder_state['company_id']
     except BusinessError as error:
         return [error.detail]
     errors, covered, expected, selected, declared_gaps, seen = [], set(), {}, {}, {}, set()
@@ -141,6 +142,7 @@ def issues(tid, content, *, preflight=True):
     from . import outline_requirements
     try:
         requirements = outline_requirements.placements(outline_requirements.read(tid))
+        ledger = build_state.section_deliverables(tid, sections.values())
     except ValueError as error:
         return [str(error)]
     authoritative = {}
@@ -176,6 +178,10 @@ def issues(tid, content, *, preflight=True):
                 raise ValueError('招标依据须逐字使用当前目录节点依据，不能用素材或内部编号替代')
             if body_contract.is_pricing(section['display_title']) and purpose != '报价批注':
                 raise ValueError('报价章节用途只能为报价批注，保留原文，不填写或提问')
+            if purpose == '资料清单' or section.get('generated_checklist'):
+                if not section.get('generated_checklist') or purpose != '资料清单' or material != '—' or scope != '—' or row['缺口'] != '—':
+                    raise ValueError('资料清单由程序按本册实际并入内容生成，无须选材')
+                continue
             if material == '—':
                 if purpose not in {'排版', '用户授权撰写'} and row['缺口'] == '—':
                     raise ValueError('没有材料须点名缺口，不能默认自行生成')
@@ -188,6 +194,10 @@ def issues(tid, content, *, preflight=True):
                 item = db.kb_get_item(material)
                 if not item or item['company_id'] != company_id:
                     raise ValueError('公司资料 ID 不存在或不属于当前投标主体')
+                if purpose == '原件证明':
+                    for proof in delivery_materials.proof_rules(ledger[path]):
+                        if issue := delivery_materials.mismatch(item, proof, bidder_state):
+                            raise ValueError(f'「{item["title"]}」：{issue}')
                 if purpose not in {'原件证明', '事实填空'}:
                     raise ValueError('公司资料用途须为原件证明或事实填空；一节可分别列多行')
                 if scope != ('整件' if purpose == '原件证明' else '字段'):
@@ -195,7 +205,13 @@ def issues(tid, content, *, preflight=True):
                 from ..knowledge import store
                 original = store.kb_files_dir() / item['file_name']
                 if not original.is_file():
-                    raise ValueError('已选公司原件不存在，请明确缺口')
+                    raise ValueError('已选公司原件不存在，请核对公司资料库')
+                if preflight and purpose == '原件证明' and original.suffix.lower() == '.docx':
+                    src = Document(original)
+                    try:
+                        complete_word_elements(src, range(len(src.element.body)))
+                    except ValueError as error:
+                        raise ValueError(f'{original.name} / 整件：{error}') from error
                 if required_years:
                     if purpose != '原件证明':
                         raise ValueError('年度报告须使用原件证明，不以事实摘录代替')
@@ -257,9 +273,17 @@ def issues(tid, content, *, preflight=True):
                 raise ValueError('材料只能填写一个原始 kb_ / blk_ ID、sources/原文件名或“—”；多项材料分行')
         except (ValueError, StopIteration, OSError, BadZipFile, PackageNotFoundError, XMLSyntaxError) as error:
             errors.append(f'{label} [{purpose}／材料／采用范围／要求年度]：{error}')
+    selected_forms = {(row['章节路径'], row['材料'], row['采用范围']) for row in rows
+                      if row['用途'] in ('格式件', '报价批注')}
+    for path, entries in ledger.items():
+        for key, item in entries.items():
+            for name, start, end in item['template']:
+                scope = f'L{start}-L{end}'
+                if (path, 'sources/' + name, scope) not in selected_forms:
+                    errors.append(f'{key}「{item["title"]}」：{path} 须采用台账绑定的完整原表样 {name} {scope}')
     for path in sorted(sections.keys() - covered):
         errors.append(f'写作指引缺少章节：{path}')
-    source_rows = {row['章节路径'] for row in rows if row['用途'] in ('格式件', '原件证明', '报价批注')}
+    source_rows = {row['章节路径'] for row in rows if row['用途'] in ('格式件', '原件证明', '报价批注', '资料清单')}
     for path in sorted(covered - source_rows):
         if sections[path]['delivery'] == '模板或附件填充':
             errors.append(f'{path}：模板或附件须登记格式件、原件证明或报价批注；缺原件时明确具体缺口')
@@ -307,7 +331,12 @@ def material_basis(rows):
 
 def context(tid, path):
     """只展开本节选材；公司事实由人工核对精读工具提供，不能把摘要当事实。"""
-    result = ['本节写作指引（逐项完成，各项缺口写清 Word 批注，不要求照抄句子）：']
+    from .build_state import section_deliverables
+    entries = section_deliverables(tid).get(path, {})
+    result = [f'本节原文交付项 {key}「{item["title"]}」：' +
+              '；'.join(f'{name}（L{start}-L{end}）' for name, start, end in item['evidence'])
+              for key, item in entries.items()]
+    result.append('本节写作指引（逐项完成，各项缺口写清 Word 批注，不要求照抄句子）：')
     for row in for_section(tid, path):
         result.append('；'.join(f'{key}：{row[key]}' for key in COLUMNS[1:]))
         material = row['材料']
@@ -333,7 +362,7 @@ def context(tid, path):
 
 def adoption_issues(tid, path, doc, actual_path):
     """从计划查实际采用，不从已注入项目反推“全部完成”。"""
-    from . import build_state, page_flow
+    from . import bidder, build_state, delivery_materials, page_flow
     from ..knowledge import store
     from ..parse import pdfium_kit
     from ..tools.docx_ops import original_usage, material_receipts, content_receipt, receipt_issues, section_comments_labeled
@@ -342,6 +371,18 @@ def adoption_issues(tid, path, doc, actual_path):
     comments = '\n'.join(text for _, text in section_comments_labeled(doc))
     dependencies = build_state.read(tid).get('asset_dependencies', {}).get(path, {}).get('assets', {})
     errors, receipts = [], {}
+    planned_proofs = {row['材料'] for row in rows if row['用途'] == '原件证明'}
+    proofs = delivery_materials.proof_rules(build_state.section_deliverables(tid).get(path, {}))
+    if proofs and (planned_proofs - {'—'} or any(key.startswith('kb_') for key in originals)):
+        for proof in proofs:
+            issues, _ = delivery_materials.embedded_evidence(bidder.status(tid), proof, doc, actual_path)
+            errors.extend(issues)
+    elif proofs and content_receipt(doc, list(doc.element.body), path=actual_path)['images']:
+        errors.append('本节含未经选材台账核准的图片，请按证据条件重做')
+    for key in originals:
+        if key.startswith('kb_') and key not in planned_proofs:
+            item = db.kb_get_item(key)
+            errors.append('正文仍含未选用的公司原件，请按更正后的选材重做本节：' + (item['title'] if item else key))
     for row in rows:
         material, purpose, scope = (row[k] for k in ('材料', '用途', '采用范围'))
         if row['缺口'] != '—' and not comments.strip():

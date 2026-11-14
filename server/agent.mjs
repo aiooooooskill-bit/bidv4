@@ -18,6 +18,8 @@ export function apply(ctx){
   if(!args.task_id){const {tasks}=await ctx.bidBusiness.tasks();return JSON.stringify({tasks:tasks.slice(0,20).map(t=>({id:t.id,title:display(t.title),stage:t.stage})),...(exec?.agent?{attachments:await chatAttachments(ctx,exec.agent)}:{})})}
   const value=await projectStatus(ctx,args.task_id,link);value.outputs=value.outputs.map(o=>({...o,name:display(o.name)}));value.documents=value.documents.map(d=>({...d,name:display(d.name)}));return JSON.stringify(value);
  }});
+ // Team policy is a host section in DSH rc.2. Shadow it only in the bid preset.
+ ctx.systemPrompt.section({name:'team:policy',order:ctx.systemPrompt.getSectionOrder('TEAM_POLICY'),text:''});
  // Restrict this preset to its business tools, including after recompose.
  const compositionScope=scopeOf(ctx),installed=new Map(),installing=new Set();
  const belongs=agent=>scopeChainOf(scopeOf(agent.ctx)).includes(compositionScope);
@@ -26,7 +28,7 @@ export function apply(ctx){
   if(installing.has(agent))return;
   installing.add(agent);
   try{
-   const fiber=agent.ctx.inject(['tools','systemPrompt','subagents','agentLoop'],c=>{c.systemPrompt.context({name:'bid-project',order:900,text:()=>{
+   const fiber=agent.ctx.inject(['tools','systemPrompt','subagents','agentLoop','agents'],c=>{c.systemPrompt.context({name:'bid-project',order:900,text:()=>{
     const tid=taskForAgent(agent);if(!tid)return '';
     const project='当前项目：'+tid+'\n'+taskPathContext(tid);
     if(!c.tools.get('edit_docx',agent))return project;
@@ -38,7 +40,7 @@ export function apply(ctx){
  };
  const remove=agent=>{const fiber=installed.get(agent);if(!fiber)return;installed.delete(agent);return fiber.dispose()};
  const reconcile=()=>{for(const agent of ctx.agents.list())if(belongs(agent))install(agent);else remove(agent)};
- ctx.on('agent/created',async({agent})=>{await install(agent)});
+ ctx.on('agent/created',({agent})=>{if(belongs(agent))install(agent)});
  ctx.on('agent/disposed',({agent})=>{remove(agent)});
  ctx.on('tools/change',reconcile);
  ctx.effect(()=>async()=>{const fibers=[...installed.values()];installed.clear();await Promise.all(fibers.map(f=>f.dispose()))},'ooo-bidpliot-display: Agent restrictions');

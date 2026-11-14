@@ -45,7 +45,7 @@ export async function apply(ctx){
   const role=subtaskRole(agent);if(!role||installed.has(agent))return;
   const assignment=role==='tender-body-writer'?await bodyAssignment(taskOf(agent),agent.id):null;
   const allow=assignment?.read_only?subtaskTools[role].filter(name=>writingReadTools.includes(name)):subtaskTools[role];
-  if(role==='tender-analysis-writer')setStageToolNames(agent,allow);
+  setStageToolNames(agent,allow);
   const persona=assignment?.read_only?roles.find(value=>value.name===role).read_only_persona:subtaskProfiles[role].persona;
   const fiber=agent.ctx.inject(['tools','systemPrompt'],c=>{
    c.tools.restrict({allow});
@@ -93,8 +93,8 @@ export async function apply(ctx){
   for(const context of result.additionalContexts??[])exec.deferContext(context);
   return {source,name:doc.name,sources:sourceIndex(docs),content:result.content,meta:result.meta};
  }});
- ctx.tools.register({name:'prepare_review_documents',description:'解析本次招标和投标文件，复用现有解析器与同模型OCR。返回sources清单：source是本轮来源编号，kind区分招标/投标，name是真实完整文件名；用read_source读取并记录来源编号和行号。不改写投标文件。',parameters:{type:'object',properties:{},additionalProperties:false},output:{schema:{type:'object'},render:(_args,value)=>[{type:'text',text:JSON.stringify(value)}]},async execute(_args,exec){const task_id=taskOf(exec.agent);for(const item of await business(ctx,'review_prepare',{task_id},{signal:exec.signal}))await transcribe(ctx,item.prepared,exec);return {sources:sourceIndex(await sourceDocuments(exec))}}});
- ctx.tools.register({name:'save_review_report',description:'保存本轮完整审查。content_md是一份Markdown文本，一个一级标题后先列完整业务表，全部说明在表后。每表最后两列为招标依据、投标依据，填写来源和行号，如d1L12或d1L12-L15，多个以中文分号分隔。招标依据必填，实际缺失投标材料可空投标依据并如实说明。业务列动态组织，完整保留条件、限制、响应事实和结论。程序绑定解析稿版本并生成完整文件名及行号；保存路径由程序绑定，不普通write/edit。',parameters:{type:'object',properties:{content_md:{type:'string',description:'完整Markdown；依据列填写来源编号和行号，如d1L12或d1L12-L15，其余列与表后说明保持既有规范和完整内容。'}},required:['content_md'],additionalProperties:false},output:{schema:{type:'object'},render:(_a,value)=>[{type:'text',text:JSON.stringify(value)}]},async execute({content_md},exec){return business(ctx,'review_save',{task_id:taskOf(exec.agent),session_id:exec.agent.session.id,content_md},{signal:exec.signal})}});
+ ctx.tools.register({name:'prepare_review_documents',description:'解析本次招标和投标文件，复用现有解析器与同模型OCR。返回 sources 来源清单和本次必须逐项核验的 deliverables。source是本轮来源编号，kind区分招标/投标，name是真实完整文件名；用read_source读取并记录来源编号和行号。不改写投标文件。',parameters:{type:'object',properties:{},additionalProperties:false},output:{schema:{type:'object'},render:(_args,value)=>[{type:'text',text:JSON.stringify(value)}]},async execute(_args,exec){const task_id=taskOf(exec.agent);for(const item of await business(ctx,'review_prepare',{task_id},{signal:exec.signal}))await transcribe(ctx,item.prepared,exec);return {sources:sourceIndex(await sourceDocuments(exec)),deliverables:await business(ctx,'review_deliverables',{task_id},{signal:exec.signal})}}});
+ ctx.tools.register({name:'save_review_report',description:'保存本轮完整审查。content_md是一份Markdown文本，一个一级标题后先列完整业务表，全部说明在表后。每表最后两列为招标依据、投标依据，填写来源和行号，如d1L12或d1L12-L15，多个以中文分号分隔。招标依据必填，实际缺失投标材料可空投标依据并如实说明。prepare_review_documents 返回交付项时，报告须逐项填写「交付项编号」与「核验结论」（符合、不符合、待核对、缺失）；每项一行，符合须引用对应成稿。其余业务列按需组织。程序绑定解析稿版本并生成完整文件名及行号；保存路径由程序绑定，不普通write/edit。',parameters:{type:'object',properties:{content_md:{type:'string',description:'完整Markdown；依据列填写来源编号和行号，如d1L12或d1L12-L15，其余列与表后说明保持既有规范和完整内容。'}},required:['content_md'],additionalProperties:false},output:{schema:{type:'object'},render:(_a,value)=>[{type:'text',text:JSON.stringify(value)}]},async execute({content_md},exec){return business(ctx,'review_save',{task_id:taskOf(exec.agent),session_id:exec.agent.session.id,content_md},{signal:exec.signal})}});
 
  registerNative({name:'parse_document',description:'解析已上传来源；file_name 只传含扩展名的原文件名，不传目录。扫描页与图片使用同一dsh模型，返回Markdown、大纲及元信息的项目相对路径。',parameters:{file_name:{type:'string',required:true}},output:{schema:{type:'object',properties:{},additionalProperties:true},render:(_args,value)=>[{type:'text',text:JSON.stringify(value)}]},async execute({file_name},exec){
   const task_id=taskOf(exec.agent),prepared=await transcribe(ctx,await business(ctx,'prepare',{task_id,file_name},{signal:exec.signal}),exec);
@@ -186,32 +186,32 @@ export async function apply(ctx){
    run=await startSubtask(ctx,{parent:exec.agent,signal:exec.signal,childId,label:role.description,role:role.name,prompt:[{type:'text',text:description}]});
    const result=await run.result;exec.signal.throwIfAborted();if(result.stopReason!=='completed')throw await subagentFailure(ctx,run,result,'子Agent未完成');
    await business(ctx,'inherit_asset_reads',{task_id:taskId,session_id:exec.agent.session.id,from_session_id:run.childId,section_paths:body?.section_paths??[]},{signal:exec.signal});
+   const summary=result.output.filter(b=>b.type==='text').map(b=>b.text).join('\n');
    if(body){
     const assignment=await bodyAssignment(taskId,childId);
     if(!assignment||assignment.status!=='active')throw new Error('正文写手的章节分配已变化，无法确认本轮成果');
     const state=await business(ctx,'state',{task_id:taskId},{signal:exec.signal});
     const missing=unverifiedAssignments(assignment.section_paths,state.body_sections,assignment.action_id);
-    if(missing.length)throw new Error('正文子任务尚未完成本轮章节校验：'+missing.join('、')+'；请仅处理并校验这些章节');
+    if(missing.length)throw new Error('正文子任务尚未完成本轮章节校验：'+missing.join('、')+'；请仅处理并校验这些章节'+(summary.trim()?'\n写手说明：'+summary.slice(0,1400):''));
    }
-   const summary=result.output.filter(b=>b.type==='text').map(b=>b.text).join('\n');
    return summary;
   }finally{try{await run?.dispose()}finally{releaseSlot?.();await releaseAssignment?.()}}
  }
  registerNative({name:'task',isConcurrencySafe:args=>args.subagent_type==='tender-body-writer',description:roles.map(r=>r.name+'：'+r.description).join('\n')+'。主子Agent使用同一模型。',parameters:{subagent_type:{type:'string',required:true,enum:roles.map(r=>r.name)},description:{type:'string',required:true}},output:{schema:{type:'string'},render:(_args,value)=>[{type:'text',text:value}]},execute:runRole});
 
  const writingRuns=new Set();
- registerNative({name:'run_body_writers',description:'写作指引与共用事实就绪后，程序按本轮待写章节自动派发独立写手，复用 DSH 槽位；返回每节的校验结果。只调用一次。',
+ registerNative({name:'run_body_writers',description:'写作指引与共用事实就绪后，程序按本轮待写章节自动派发独立写手，复用 DSH 槽位；返回每节的校验结果。同一份指引只派发一次，退回并重选后可以再派发。',
   parameters:{},output:{schema:{type:'string'},render:(_args,value)=>[{type:'text',text:value}]},async execute(_args,exec){
    const tid=taskOf(exec.agent),signal=exec.signal,latest=resolve(dataRoot,'actions',tid,'latest.json');
    const record=JSON.parse(await readFile(latest,'utf8'));
-   const key=tid+':'+record.action_id;
    const initial=await business(ctx,'body_writer_inputs',{task_id:tid},{signal});
+   const key=tid+':'+record.action_id+':'+JSON.stringify(initial.basis);
    if(initial.preparation.guide!=='ready'||initial.preparation.promises!=='ready')throw new BusinessError(409,'请先完成写作指引和共享事实');
    if(writingRuns.has(key))throw new BusinessError(409,'本轮写手已经派发；未完成章节保留，须从制作入口继续');
    writingRuns.add(key);
    if(writingRuns.size>256)writingRuns.delete(writingRuns.values().next().value);
    const ready=new Set(initial.sections.filter(s=>s.status==='ready').map(s=>s.path));
-   const pending=record.section_paths.filter(path=>!ready.has(path));
+   const pending=initial.sections.filter(s=>!s.generated_checklist&&(record.section_paths.includes(s.path)||(record.kind==='build'&&s.reselect))&&!ready.has(s.path)).map(s=>s.path);
    const active=new Map(), results=[];
    const capacity=Math.max(1,ctx.subagents.config.maxActiveSubagents.get());
    async function launch(path){
@@ -220,6 +220,8 @@ export async function apply(ctx){
     const state=await business(ctx,'body_writer_inputs',{task_id:tid},{signal});
     if(JSON.stringify(state.basis)!==JSON.stringify(initial.basis)
        ||state.preparation.guide!=='ready'||state.preparation.promises!=='ready')throw new BusinessError(409,'共用制作依据已变化，请重新核对');
+    const proof=await business(ctx,'write_proof_section',{path},{signal,taskId:tid,sessionId:record.session_id,callId:exec.callId});
+    if(proof.handled)return;
     return runRole({subagent_type:'tender-body-writer',section_path:path},exec);
    }
    let halted;

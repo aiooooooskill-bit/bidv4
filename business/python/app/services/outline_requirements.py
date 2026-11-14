@@ -33,7 +33,8 @@ def _front_page(row):
 
 
 def _directory_row(row):
-    return row['适用'] in DEFAULT_APPLICABILITY or row.get(SOURCE_HEADING) == '是'
+    from .outline_reconciliation import row_ids
+    return row['适用'] in DEFAULT_APPLICABILITY or row.get(SOURCE_HEADING) == '是' or bool(row_ids(row))
 
 
 def check_front_pages(doc):
@@ -196,7 +197,29 @@ def _check_scores(tid, rows):
     if not path.is_file():
         raise ValueError('编排表须在本轮评分解读保存后登记')
     scores = {row['评分编号']: row for row in _scores(path.read_text(encoding='utf-8'))}
+    _check_score_sources(tid, scores.values())
     _check_score_placements(rows, scores)
+
+
+def _check_score_sources(tid, rows):
+    from . import lot_analysis, lots
+    from .outline_reconciliation import covers
+
+    if lots.metadata(tid):
+        return
+    sources = lot_analysis.sources(tid)
+    cited = [ref for row in rows for ref in citation_ranges(row['依据'], list(sources), {'file': None})]
+    missing = []
+    for name, source in sources.items():
+        for _, headers, table in iter_tables('\n'.join(source['lines'])):
+            if not headers or not {'评分项', '评分标准', '分值'} <= set(headers):
+                continue
+            points = headers.index('分值')
+            for line, cells in table:
+                if re.fullmatch(r'\d+(?:\.\d+)?\s*分?', cells[points]) and not covers([(name, line, line)], cited):
+                    missing.append(f'{name} L{line}「{cells[headers.index("评分项")]}」')
+    if missing:
+        raise ValueError('评分解读漏掉原文有独立分值的表格行：' + '；'.join(missing))
 
 
 def _check_score_placements(rows, scores):
@@ -253,11 +276,20 @@ def _submission(tid):
     return _delivery_rows(path.read_text(encoding='utf-8'))
 
 
-def check_analysis_table(document, content):
+def check_analysis_table(document, content, tid=None):
     if document == 'evaluation':
-        _scores(content)
+        scores = _scores(content)
+        if tid is not None:
+            _check_score_sources(tid, scores)
     elif document == 'requirements-submission':
         _delivery_rows(content)
+    elif document == 'requirements-format':
+        from .outline_reconciliation import analysis_deliverables, analysis_outline, check_format_analysis
+        if tid is None:
+            analysis_deliverables(content)
+            analysis_outline(content)
+        else:
+            check_format_analysis(tid, content)
 
 
 def compilation_rows(tid, content):
@@ -327,11 +359,16 @@ def scaffold(rows):
         evidence = source_templates.get(key, row)['依据']
         mode = {'部分':'目录容器','章节':'目录容器','目录页':'目录容器','格式件':'模板或附件填充',
                 '证明':'模板或附件填充','财报':'模板或附件填充'}.get(kind, '正文编写')
+        if row['适用'] == '有条件':
+            mode = '待核验'
         name = _directory_title(row, year)
         year_field = ' | 年度=' + year if year else ''
         note = row['说明'].replace('|', '｜') if row['说明'] not in ('', '—') else ''
         if row['适用'] not in DEFAULT_APPLICABILITY:
             note = '，'.join(filter(None, (row['适用'], note)))
+        if not note:
+            note = {'格式件': '采用招标原表样，保留条款、表格及签章栏。',
+                    '证明': '按招标依据核对并提供适用的证明原件。'}.get(kind, '')
         overview = f' | 概述={note}' if note else ''
         result = ['  '*depth + f'- {name} :: 交付形态={mode} | 要求={key} | 依据={evidence}{year_field}{overview}']
         for child in children:
@@ -417,9 +454,11 @@ def check(tid, docs, sources=None, *, rows=None):
                 elif kind == '目录页':
                     if node['目录名称'] != '目录' or node.get('交付形态') != '目录容器' or node.get('children'):
                         errors.append(f'{key}「{row["事项"]}」须为合册生成的目录页')
-                elif kind == '格式件' and node.get('交付形态') != '模板或附件填充':
+                elif row['适用'] == '有条件' and node.get('交付形态') != '待核验':
+                    errors.append(f'{key}「{row["事项"]}」的适用性仍待确认')
+                elif kind == '格式件' and row['适用'] != '有条件' and node.get('交付形态') != '模板或附件填充':
                     errors.append(f'{key}「{row["事项"]}」须按原格式交付')
-                elif node.get('交付形态') in ('待核验','目录容器'):
+                elif row['适用'] != '有条件' and node.get('交付形态') in ('待核验','目录容器'):
                     errors.append(f'{key}「{row["事项"]}」须落实到可制作节点')
                 if kind in SECTION_TYPES and node.get('children'):
                     errors.append(f'{key}「{row["事项"]}」是独立制作项，子项应放在其所属章节下')

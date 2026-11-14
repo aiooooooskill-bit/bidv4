@@ -243,7 +243,7 @@ def save_analysis(tid,session,document,report):
     if document not in lot_analysis.DOCUMENTS or record['kind']=='discover' and document!='structure':raise BusinessError(422,'当前阶段不允许写入此解读文档')
     content,binding=render(report,task_id=tid,action_id=record['action_id'],mode='analysis')
     try:
-        outline_requirements.check_analysis_table(document, content)
+        outline_requirements.check_analysis_table(document, content, tid)
     except ValueError as error:
         raise BusinessError(422, str(error)) from error
     from .. import runctx

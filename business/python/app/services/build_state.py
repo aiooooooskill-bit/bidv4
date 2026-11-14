@@ -44,14 +44,67 @@ def sections(tid):
             result.append({'volume': vol, 'title': title, 'display_title': node['目录名称'], 'path': path,
                            'evidence': str(node.get('依据') or '').strip() or '—', 'requirement_ids': requirements, 'accounting_year': node.get('会计年度'),
                            'delivery': delivery})
+    from .delivery_materials import generated_checklist
+    from .outline_contract import published_ledger
+    if result and published_ledger(tid):
+        ledger = section_deliverables(tid, result)
+        for section in result:
+            section['generated_checklist'] = generated_checklist(ledger[section['path']])
     return result
 
 
-def section_basis(tid, section):
+def section_deliverables(tid, items=None):
+    from . import outline_contract, outline_requirements
+    from .delivery_materials import conditions
+    from .outline_reconciliation import row_ids
+    from ..tools.validate_analysis import citation_ranges
+    import re
+
+    published = outline_contract.published_ledger(tid)
+    if published is None:
+        raise ValueError('原文交付台账未随当前目录发布，请重新编排并发布目录')
+    ledger = published['deliverables']
+    rows = outline_requirements.placements(outline_requirements.compilation_rows(tid, published['compilation']))
+    from .lot_analysis import sources
+    source_data = sources(tid)
+    evaluation = (artifact_store.work_dir(tid) / 'analysis/evaluation.md').read_text()
+    scores = {row['评分编号']: row for row in outline_requirements._scores(evaluation)}
+    details = {match[1]: match[2] for match in re.finditer(
+        r'^#{2,6}\s+(S[1-9]\d*)\b[^\n]*\n(.*?)(?=^#{1,6}\s|\Z)', evaluation, re.M | re.S)}
+
+    def evidence_text(refs):
+        return '\n'.join('\n'.join(source_data[name]['lines'][lo - 1:hi]) for name, lo, hi in refs)
+
+    result = {}
+    for section in (items if items is not None else sections(tid)):
+        ids = section['requirement_ids']
+        placement = rows.get(ids[-1], {}) if ids else {}
+        entries = {}
+        for key in row_ids(placement):
+            item = ledger[key]
+            proof = conditions(item['title'], item['title'] + ' ' + item['note'], evidence_text(item['evidence']))
+            entries[key] = {**item, **({'proof': proof} if proof else {})}
+        if placement.get('类型') == '证明':
+            for key in re.split(outline_requirements.SCORE_SEPARATOR, placement['关联评分']):
+                score = scores.get(key)
+                if not score or score['落实方式'] != '佐证':
+                    continue
+                refs = list(citation_ranges(score['依据'], source_data, {'file': None}))
+                proof = conditions(score['评分项'], details.get(key, '') + ' ' + placement['说明'], evidence_text(refs))
+                if proof:
+                    entries[key] = {'title': score['评分项'], 'kind': '证明', 'state': '评分',
+                                    'evidence': refs, 'template': [], 'proof': proof}
+        result[section['path']] = entries
+    return result
+
+
+def section_basis(tid, section, *, deliverables=None):
     from . import writing_plan
     try:
         selected = [{key: row[key] for key in writing_plan.COLUMNS}
                     for row in writing_plan.for_section(tid, section['path'])]
+        if deliverables is None:
+            deliverables = section_deliverables(tid, [section])[section['path']]
     except (ValueError, FileNotFoundError):
         return None  # 无有效逐章指引就没有当前依据；不解释旧格式。
     content = page_flow.directory(tid)['content']
@@ -66,7 +119,7 @@ def section_basis(tid, section):
     doc = next(d for d in content['response_documents'] if document_name(d) == section['volume'])
     # 编号和树序只影响合册；正文依据按章节内容及共享规划比对。
     root = artifact_store.work_dir(tid)
-    shared = {'plan': selected, 'materials': writing_plan.material_basis(selected),
+    shared = {'plan': selected, 'deliverables': deliverables, 'materials': writing_plan.material_basis(selected),
               'promises': page_flow.file_hash(root / 'body/关键事实与承诺.md')
               if (root / 'body/关键事实与承诺.md').is_file() else None}
     from .asset_usage import basis as asset_basis
@@ -115,20 +168,27 @@ def snapshot(tid, versions=None):
             if not changes[kind]:
                 changes[kind] = ['当前准备尚未校验并记录']
     items = []
-    for section in sections(tid):
+    current_sections = sections(tid)
+    from .outline_contract import published_ledger
+    ledger = section_deliverables(tid, current_sections) if current_sections and published_ledger(tid) else {}
+    for section in current_sections:
         exists = (root / section['path']).is_file()
         basis = stored.get('sections', {}).get(section['path'])
         pending = stored.get('pending_sections', {}).get(section['path'])
         proof = stored.get('section_validations', {}).get(section['path'])
         proof_current = exists and _section_proof_current(root, section['path'], basis, proof)
         status = ('missing' if not exists else 'draft' if pending else 'unverified' if not proof_current
-                  else 'ready' if basis == section_basis(tid, section) else 'stale')
+                  else 'ready' if section['path'] in ledger and basis == section_basis(
+                      tid, section, deliverables=ledger[section['path']]) else 'stale')
         validated_actions = proof['action_ids'] if status == 'ready' else []
         items.append({**section, 'status': status, 'validated_action_ids': validated_actions,
+                      'reselect': bool(stored.get('reselect_sections', {}).get(section['path'])),
+                      'obligations': list(ledger.get(section['path'], {})),
                       'modified_at': (root / section['path']).stat().st_mtime_ns / 1_000_000 if exists else None})
     body_files = [p.relative_to(root).as_posix() for p in (root / 'body').rglob('*.docx') if not p.name.startswith('整本-')]
     expected = {s['path'] for s in items}
     return {'build_preparation': planning, 'build_preparation_changes': changes, 'body_sections': items,
+            'returned_materials': stored.get('returned_materials', {}),
             'orphan_body_files': sorted(set(body_files) - expected),
             'volume_states': volume_states(tid, stored)}
 
@@ -186,59 +246,41 @@ def validate_preparation(tid, stage, content, *, evidence_hash=None):
             raise ValueError('写作指引引用校验未通过：' + '；'.join(issues))
 
 
-def begin_guide_candidate(tid, action):
-    """Pin the official guide and its inputs before editing the candidate."""
-    with artifact_store.write_lock():
-        value = read(tid)
-        if value.get('guide_candidate', {}).get('action') != action:
-            value['guide_candidate'] = {'action': action, 'baseline': preparation_stamp(tid, 'guide'), 'rejections': []}
-            save(tid, value)
+def save_planned_guide(tid, session, action, content, *, corrected=None):
+    from . import source_evidence
 
-
-def submit_guide_candidate(tid, session, action):
-    root = artifact_store.work_dir(tid)
-    target = root / 'body/写作指引.md'
-    candidate = root / 'body/.guide-drafts' / (action + '.md')
-    if not candidate.is_file():
-        return '[校验未通过] 请先用 write 提交完整写作指引候选，再调用 validate_body。'
-    content = candidate.read_text(encoding='utf-8')
-    signature = page_flow.digest(content)
     with artifact_store.write_lock():
-        value = read(tid)
-        current = value.get('guide_candidate', {})
-        if (current.get('action') != action or current['baseline'] != preparation_stamp(tid, 'guide')
-                or candidate.read_text(encoding='utf-8') != content):
-            return '[指引依据已变化] 请重新核对当前解读、目录、主体及已保存指引；正式指引保留。'
-        attempts = current['rejections']
-        if current.get('stopped'):
-            return current['stopped']
+        record = source_evidence.active(tid, session, kinds=('guide', 'body', 'build'))
+        if record['action_id'] != action:
+            return ['制作动作已变化，请重新读取当前目录和候选']
         issues = guide_reference_issues(tid, content)
         if issues:
-            repeated = any(item == signature for item in attempts)
-            stopped = repeated or len(attempts) >= 1
-            message = ('[指引准备终止] ' if stopped else '[校验未通过] ') + '\n'.join(
-                ['正式指引保留。' + ('重复提交同一候选或集中修正仍有问题。' if stopped else '请集中修正以下各项后重交一次。'),
-                 *issues])
-            attempts.append(signature)
-            if stopped:
-                current['stopped'] = message
-            save(tid, value)
-            return message
+            return issues
+        target = artifact_store.work_dir(tid) / 'body/写作指引.md'
+        value = read(tid)
+        if corrected and any(value.get('returned_materials', {}).get(path) != rejected
+                             for path, rejected in corrected.items()):
+            return ['退回记录已变化，请重新读取当前候选']
+        for path in corrected or {}:
+            value.setdefault('reselect_sections', {})[path] = True
+            value['returned_materials'].pop(path, None)
         _commit_guide(tid, target, content, value, session)
-        return '[校验通过] 写作指引候选及依据已同时保存，可以继续整理承诺清单。'
+    return []
 
 
 def _commit_guide(tid, target, content, value, session):
     from .asset_usage import attach_reads
     from .source_usage import record_use
     before = target.read_text(encoding='utf-8') if target.is_file() else None
+    keep_promises = value.get('promises') == preparation_stamp(tid, 'promises', stored=value)
     record_use(tid, value, 'guide', [], replace=True)
     attach_reads(tid, value, 'guide', session, replace=True, guide_content=content)
     try:
         artifact_store._atomic_write(target, content)
-        value.pop('guide_candidate', None)
         value['guide_evidence'] = {'hash': page_flow.file_hash(target)}
         value['guide'] = preparation_stamp(tid, 'guide', stored=value)
+        if keep_promises:
+            value['promises'] = preparation_stamp(tid, 'promises', stored=value)
         save(tid, value)
     except Exception:
         if before is None:
@@ -340,6 +382,7 @@ def _record_validation_locked(tid, path, section):
         value.setdefault('section_validations', {})[path] = {
             'hash': pending['hash'], 'basis': pending['basis'], 'action_ids': action_ids}
         value['pending_sections'].pop(path)
+        value.get('reselect_sections', {}).pop(path, None)
         save(tid, value)
 
 
@@ -380,6 +423,8 @@ def volume_blockers(tid, volume, stored=None):
             path = section['path']
             current = [r for r in rows if r['章节路径'] == path]
             title = section['display_title']
+            if path in stored.get('returned_materials', {}):
+                result.append(f'{title}：素材已退回待重选')
             if not current:
                 result.append(f'{title}：缺少本节写作指引')
             if not (root / path).is_file():
@@ -415,11 +460,23 @@ def volume_states(tid, stored):
         exists = file.is_file()
         intact = exists and packaged_word is not None and page_flow.file_hash(packaged_word)==metadata.get('sha256')
         blockers = volume_blockers(tid, name, stored)
-        ready = intact and not blockers and stamp == {'basis': volume_basis(tid, doc), 'content_seq': row['content_seq'], 'hash': page_flow.file_hash(file)}
+        current = {'basis': volume_basis(tid, doc), 'hash': page_flow.file_hash(file)} if exists else None
+        ready = intact and not blockers and stamp == {**current, 'content_seq': row['content_seq']}
+        assembled = bool(ready or (current and not stored.get('returned_materials')
+                                   and stored.get('assembled_volumes', {}).get(name) == current))
         result.append({'name': name, 'path': path, 'artifact_id': row['artifact_id'] if row else None,
                        'status': 'missing' if not exists else 'ready' if ready else 'stale',
+                       'assembled': assembled,
                        'blockers': blockers})
     return result
+
+
+def record_assembly(tid, doc, path):
+    with artifact_store.write_lock():
+        value = read(tid)
+        value.setdefault('assembled_volumes', {})[document_name(doc)] = {
+            'basis': volume_basis(tid, doc), 'hash': page_flow.file_hash(path)}
+        save(tid, value)
 
 
 def record_volume(tid, name, artifact_id):

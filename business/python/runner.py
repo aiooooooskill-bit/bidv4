@@ -50,7 +50,9 @@ async def dispatch():
     if op in ('outline_begin','outline_status'):
         from app.services import outline_contract
         tid=args['task_id']
-        if op=='outline_begin':return outline_contract.begin(tid,args['action_id'])
+        if op=='outline_begin':
+            with artifact_store.write_lock():
+                return outline_contract.begin(tid,args['action_id'])
         return outline_contract.status(tid,args['action_id'])
     if op=='routes':return ROUTES
     if op=='asset_access':
@@ -59,6 +61,7 @@ async def dispatch():
     if op=='bidder_snapshot':
         from app.services.bidder import snapshot_for_task
         return snapshot_for_task(args['task_id'])
+    if op=='review_deliverables':return review.deliverables(args['task_id'])
     if op=='review_prepare':return review.prepare(args['task_id'])
     if op=='review_documents':return review.prepared_documents(args['task_id'])
     if op=='review_evidence_index':return list(review.evidence_documents(args['task_id']).values())
@@ -153,11 +156,6 @@ async def dispatch():
     if op=='record_preparation':
         build_state.record_preparation(args['task_id'], args['stage'], args.get('session_id'))
         return {'ok': True}
-    if op=='begin_guide_candidate':
-        build_state.begin_guide_candidate(args['task_id'], args['action_id'])
-        return {'ok': True}
-    if op=='submit_guide_candidate':
-        return build_state.submit_guide_candidate(args['task_id'], args['session_id'], args['action_id'])
     if op=='check_preparation_write':
         build_state.check_preparation_write(args['task_id'], args['stage'], args['content'])
         return {'ok': True}
@@ -213,6 +211,10 @@ async def dispatch():
             if str(result).startswith('[校验通过]'):
                 if section_revalidation.accept(request['task_id'], request.get('session_id', ''), section, revalidation):
                     result += '\n[核验保留] 当前明确修订范围内已登记本次依据；原DOCX字节保持不变。'
+                if revalidation:
+                    obligations = build_state.section_deliverables(request['task_id']).get(section, {})
+                    if obligations:
+                        result += '\n[原文交付项] ' + '、'.join(f'{key}「{item["title"]}」' for key, item in obligations.items())
             elif str(result).startswith(('[校验未通过]', '[校验失败]')):
                 if section_revalidation.reject(request['task_id'], request.get('session_id', ''), section, revalidation):
                     result += '\n[已退回待校验] 本轮复核未通过，原DOCX与旧合稿文件保留。'
@@ -222,7 +224,7 @@ async def dispatch():
     if op=='export':
         tool_context()
         current=build_state.snapshot(request['task_id'])
-        blocked={section['volume'] for section in current['body_sections'] if section['status'] in ('missing','draft')}
+        blocked={section['volume'] for section in current['body_sections'] if not section.get('generated_checklist') and section['status'] in ('missing','draft')}
         if current['orphan_body_files']:blocked.update(v['name'] for v in current['volume_states'])
         if blocked:
             details = [v['name'] + '：' + '；'.join(v['blockers']) for v in current['volume_states'] if v['name'] in blocked and v['blockers']]
@@ -237,6 +239,10 @@ async def dispatch():
     if op=='dispatch_context':
         from app import dispatch_enrich
         return dispatch_enrich.body_dispatch(args.get('description',''),request['task_id'],args.get('section_path'))
+    if op=='write_proof_section':
+        from app.services import proof_section
+        tool_context()
+        return proof_section.write(request['task_id'], request['session_id'], args['path'])
     if op=='body_writer_inputs':
         from app.services import lot_inputs, lots
         tid = args['task_id']

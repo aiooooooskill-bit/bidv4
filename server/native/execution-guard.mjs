@@ -1,5 +1,5 @@
 import {analysisDocuments,currentAnalysisDocument} from './analysis-topics.mjs';
-import {mkdir,readFile,writeFile} from 'node:fs/promises';
+import {readFile} from 'node:fs/promises';
 import {createUserMessage} from '@deepseek-ai/dsh-llm';
 import {basename,join,resolve} from 'node:path';
 import {business,dataRoot,root,BusinessError} from './business.mjs';
@@ -12,8 +12,8 @@ import {analysisHash,evidenceSources,evidenceSourceNames,evidenceSource,evidence
 const planningFiles={'body/写作指引.md':'guide','body/关键事实与承诺.md':'promises'};
 export const chapterTools=new Set(['docx_section_create','edit_docx','docx_material_inject','docx_source_inject','docx_image_insert','docx_comment_add','docx_diagram_insert','docx_html_figure']);
 const lotTools=new Set(['lot_analysis_context','write_lot_analysis','lot_input_context','plan_lot_inputs']);
-const outlineWrites=new Set(['compose_outline','adopt_material_blocks','assemble_tender']);
-const mutations=new Set([...chapterTools,...outlineWrites,'run_body_writers','write_lot_analysis','write_analysis','plan_lot_inputs','save_review_report','docx_section_repartition','docx_format_rule','write','edit','build_preparation','validate_body','docx_assemble_volume','publish_artifact']);
+const outlineWrites=new Set(['write_source_deliverables','compose_outline','assemble_tender']);
+const mutations=new Set([...chapterTools,...outlineWrites,'run_body_writers','plan_guide','return_guide_material','write_lot_analysis','write_analysis','plan_lot_inputs','save_review_report','docx_section_repartition','docx_format_rule','write','edit','build_preparation','validate_body','docx_assemble_volume','publish_artifact']);
 const pricing=/报价|价格|单价|总价|税率|税额|发票|纳税人|折扣率/;
 
 // Use the official around-dispatch hook so parent, child and plain file tools
@@ -72,7 +72,7 @@ export function installExecutionGuard(ctx,{structureWritten,analysisWritten,prep
   const actualCwd=ctx.workingDirectory.get(exec.agent.session),tid=taskForAgent(exec.agent)??basename(actualCwd),cwd=join(dataRoot,'workspace',tid);
   if(!taskForAgent(exec.agent)&&resolve(actualCwd)!==resolve(cwd))return next();
   let scoped=false;try{await readFile(join(cwd,'_meta/lot.json'));scoped=true}catch(error){if(error.code!=='ENOENT')throw error}
-  const needsWritingStage=chapterTools.has(exec.name)||['run_body_writers','docx_section_repartition','docx_assemble_volume'].includes(exec.name)||(exec.name==='validate_body'&&(exec.arguments.section==='body'||exec.arguments.section?.endsWith('.docx')));
+  const needsWritingStage=chapterTools.has(exec.name)||['run_body_writers','plan_guide','return_guide_material','docx_section_repartition','docx_assemble_volume'].includes(exec.name)||(exec.name==='validate_body'&&(exec.arguments.section==='body'||exec.arguments.section?.endsWith('.docx')));
   const stageRequired='正文写入和本轮校验须先用ooo_bidpliot_run启动对应阶段；只读核验使用revise并显式read_only=true，不能用零散工具代替本轮权限与完成记账';
   const directoryWrite=outlineWrites.has(exec.name)||(exec.name==='publish_artifact'&&exec.arguments.contract==='tender.directory/tender-response-docs@1');
   if(['read','read_image','glob','grep'].includes(exec.name)){
@@ -245,6 +245,7 @@ export function installExecutionGuard(ctx,{structureWritten,analysisWritten,prep
    exec.signal.throwIfAborted();
    const latest=JSON.parse(await readFile(join(dataRoot,'actions',tid,'latest.json'),'utf8'));
    if(latest.action_id!==record.action_id||latest.session_id!==record.session_id||latest.stopped_at)throw new BusinessError(409,'等待写入期间制作执行已变化或停止，未写入文件');
+   if(latest.preparation_error)throw new BusinessError(409,latest.preparation_error);
    if(latest.read_only&&exec.name!=='validate_body')throw new BusinessError(409,'本轮为只读核验，不能写入正文、共享准备或合册；原稿保留');
    const state=await business(ctx,'state',{task_id:tid},{signal:exec.signal});
    if(!state.bidder?.confirmed||state.bidder.stale)throw new BusinessError(409,'投标主体信息尚未确认或已变化，请停止后重新核对制作信息');
@@ -272,7 +273,7 @@ export function installExecutionGuard(ctx,{structureWritten,analysisWritten,prep
     if(!path.startsWith('body/')||!path.endsWith('.docx'))throw new BusinessError(422,'章节路径须为 body/ 开头、.docx 结尾的完整路径');
     if(relative.startsWith('work/'))throw new BusinessError(422,(exec.name==='validate_body'?'validate_body.section':'DOCX 工具路径')+' 应使用相对 work/ 的路径，如 body/章节.docx，不要添加 work/ 前缀');
     const validationOnly=exec.name==='validate_body'&&record.kind==='build'&&state.body_sections.some(s=>s.path===path);
-    if(!record.section_paths.includes(path)&&!validationOnly)throw new BusinessError(409,'路径不属于本次指定章节，请逐字使用清单中的完整路径（包含 body/）：'+record.section_paths.join('、')+'；其他章节未改动');
+    if(!record.section_paths.includes(path)&&!validationOnly&&!(record.kind==='build'&&section?.reselect&&child&&assigned.section_paths.includes(path)))throw new BusinessError(409,'路径不属于本次指定章节，请逐字使用清单中的完整路径（包含 body/）：'+record.section_paths.join('、')+'；其他章节未改动');
     if(child&&!assigned.section_paths.includes(path))throw new BusinessError(409,'仅允许操作该写手已分配章节，其他写手章节未改动');
     const target=await ctx.fs.resolve(join(cwd,'work',path),{cwd});
     const work=await ctx.fs.resolve(join(cwd,'work'),{cwd});
@@ -280,47 +281,34 @@ export function installExecutionGuard(ctx,{structureWritten,analysisWritten,prep
    }else if(exec.name==='write'||exec.name==='edit'){
     const target=await ctx.fs.resolve(exec.arguments.file_path,{cwd:actualCwd});
     const work=await ctx.fs.resolve(join(cwd,'work'),{cwd});
-    const entry=Object.entries(planningFiles).map(([path,stage])=>({stage,key:join(work.targetKey,path)})).find(e=>e.key===target.targetKey);
-    if(!entry)throw new BusinessError(409,'普通文件只能写 work/body/写作指引.md 或 work/body/关键事实与承诺.md（使用项目相对路径）；正文章节请使用 DOCX 工具');
-    const {stage}=entry;
-    if(scoped&&stage==='promises')throw new BusinessError(409,'本包承诺通过plan_lot_inputs登记，页面原生答复自动落盘；不能自由写入覆盖');
-    if(exec.agent!==agent||record.kind==='revise'||(record.kind==='guide'&&stage!=='guide')||(record.kind==='promises'&&stage!=='promises'))throw new BusinessError(409,'共享写作准备由主线程的对应准备步骤维护');
-    if(['body','build'].includes(record.kind)&&state.build_preparation[stage]==='ready')throw new BusinessError(409,'当前写作准备已就绪，请直接复用，未重写文件');
-    if(stage==='guide'){
-     await business(ctx,'begin_guide_candidate',{task_id:tid,action_id:latest.action_id},{signal:exec.signal});
-     const relative='work/body/.guide-drafts/'+latest.action_id+'.md',candidate=join(cwd,relative);
-     await mkdir(join(cwd,'work/body/.guide-drafts'),{recursive:true});
-     if(exec.name==='edit'){
-      try{await readFile(candidate,'utf8')}catch(error){if(error.code!=='ENOENT')throw error;await writeFile(candidate,await readFile(target.displayPath,'utf8'),{flag:'wx'})}
-     }
-     exec.arguments={...exec.arguments,file_path:relative};
-     const result=await next();
-     if(result?.isError)return result;
-     return {...result,additionalContexts:[...(result.additionalContexts??[]),createUserMessage({source:{kind:'ooo-bidpliot-guide-candidate'},content:[{type:'text',text:'写作指引候选已暂存（'+relative+'）。仍用原指引路径进行分段编辑；需要查看暂存内容时读取该候选。完整后调用 validate_body(section="body/写作指引.md") 提交。正式指引尚未替换。'}]})]};
+    const entry=Object.entries(planningFiles).find(([path])=>join(work.targetKey,path)===target.targetKey);
+    if(!entry)throw new BusinessError(409,'普通文件工具只写本轮关键事实与承诺；正文章节请使用 DOCX 工具');
+    const [,stage]=entry;
+    if(stage==='guide')throw new BusinessError(409,'写作指引由 guide_candidates 和 plan_guide 生成；请按原件和实际范围处理工具返回的问题');
+    if(scoped)throw new BusinessError(409,'本包承诺通过plan_lot_inputs登记，页面原生答复自动落盘；不能自由写入覆盖');
+    if(exec.agent!==agent||!['build','body','promises'].includes(record.kind))throw new BusinessError(409,'共享写作准备由主线程的对应准备步骤维护');
+    if(['body','build'].includes(record.kind)&&state.build_preparation.promises==='ready')throw new BusinessError(409,'当前写作准备已就绪，请直接复用，未重写文件');
+    if(state.build_preparation.guide!=='ready')throw new BusinessError(409,'请先校验并记录当前写作指引');
+    let content=exec.arguments.content;
+    if(exec.name==='edit'){
+     const current=await readFile(target.displayPath,'utf8'),{old_string:old,new_string:replacement,replace_all:all}=exec.arguments;
+     if(!old||!current.includes(old)||(!all&&current.split(old).length!==2))throw new BusinessError(422,'编辑内容与当前承诺清单不匹配，请先读取最新文件');
+     content=all?current.split(old).join(replacement):current.replace(old,()=>replacement);
     }
-    if(stage==='promises'&&state.build_preparation.guide!=='ready')throw new BusinessError(409,'请先校验并记录当前写作指引');
-    if(stage==='promises'){
-     let content=exec.arguments.content;
-     if(exec.name==='edit'){
-      const current=await readFile(target.displayPath,'utf8'),{old_string:old,new_string:replacement,replace_all:all}=exec.arguments;
-      if(!old||!current.includes(old)||(!all&&current.split(old).length!==2))throw new BusinessError(422,'编辑内容与当前承诺清单不匹配，请先读取最新文件');
-      content=all?current.split(old).join(replacement):current.replace(old,()=>replacement);
-     }
-     await business(ctx,'check_preparation_write',{task_id:tid,stage,content},{signal:exec.signal});
-    }
+    await business(ctx,'check_preparation_write',{task_id:tid,stage,content},{signal:exec.signal});
+   }else if(exec.name==='return_guide_material'){
+    if(child||!['guide','body','build'].includes(record.kind)||latest.end_seq!=null)throw new BusinessError(409,'选材仅由当前制作主线程退回');
+   }else if(exec.name==='plan_guide'){
+    if(child||!['guide','body','build'].includes(record.kind)||latest.end_seq!=null)throw new BusinessError(409,'写作指引仅由当前制作主线程按候选提交');
+    const result=await next();
+    if(result?.value?.blocked)await preparationFailed?.(tid,agent.session.id,'写作指引未通过预检：'+result.value.issues.join('；'));
+    return result;
    }else if(exec.name==='build_preparation'){
     if(exec.agent!==agent||record.kind==='revise'||exec.arguments.stage!=='promises'||record.kind==='guide')throw new BusinessError(409,'当前操作不允许记录其他准备阶段');
    }else if(exec.name==='validate_body'){
     const section=normalizeWorkPath(exec.arguments.section);
+    if(section==='body/写作指引.md'&&!['guide','body','build'].includes(record.kind))throw new BusinessError(409,'当前阶段不能校验写作指引');
     if(section!=='body/写作指引.md'&&section!=='body')throw new BusinessError(422,'请校验当前写作指引、指定章节或正文目录');
-    if(section==='body/写作指引.md'){
-     if(child||!['guide','body','build'].includes(record.kind))throw new BusinessError(409,'当前阶段不能提交写作指引候选');
-     const result=String(await business(ctx,'submit_guide_candidate',{task_id:tid,action_id:latest.action_id,session_id:agent.session.id},{signal:exec.signal}));
-     const stop=result.startsWith('[指引准备终止]')||result.startsWith('[指引依据已变化]');
-     if(stop)await preparationFailed?.(tid,agent.session.id,result);
-     const content=[{type:'text',text:result}];
-     return result.startsWith('[校验通过]')?{isError:false,value:result,content}:{isError:true,error:{message:result},content};
-    }
    }else if(exec.name!=='docx_assemble_volume'||record.kind!=='build'||!prepared){
     throw new BusinessError(409,'当前操作不允许发布目录或扩展合册范围');
    }

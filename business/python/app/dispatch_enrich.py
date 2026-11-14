@@ -247,7 +247,9 @@ def _section_context_lines(task_id: str, target: SectionTarget, revision: bool) 
     )
     lines: list[str] = []
     exists = (artifact_store.work_dir(task_id) / rel).is_file()
-    lines.append('派发时本节文件已存在：先读取现稿，禁止重复创建。' if exists else
+    reselected = build_state.read(task_id).get('reselect_sections', {}).get(rel)
+    lines.append('本节已退回并重选素材。根据更新后的指引重建本节，已有正文时用 docx_section_create 的 replace=true；程序会保存恢复点。' if reselected and exists and not revision else
+                 '派发时本节文件已存在：先读取现稿，禁止重复创建。' if exists else
                  '派发时本节文件不存在；本轮为修订，请报告缺失，不创建或改写。' if revision else
                  '派发时本节文件尚不存在：先调用 docx_section_create 创建，不要先调用 docx_section_read。')
     matching = [node for doc in content.get('response_documents', [])
