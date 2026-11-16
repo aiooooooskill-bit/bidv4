@@ -21,6 +21,31 @@ class SectionRename(BaseModel):
     to_title: str
 
 
+def validate_edit(previous, content):
+    """人工编辑以当前目录为准，不再要求树与生成时的编排表相同。"""
+    from .outline_requirements import check_front_pages
+
+    before, after = previous['response_documents'], content['response_documents']
+    if [(doc.get('file_id'), doc['name']) for doc in before] != [
+            (doc.get('file_id'), doc['name']) for doc in after]:
+        raise BusinessError(422, '目录编辑不能改变响应文件及其顺序')
+    if content.get('delivery_checklist') != previous.get('delivery_checklist'):
+        raise BusinessError(422, '目录编辑不能改变递交与现场事项')
+
+    def walk(nodes, depth=1):
+        for node in nodes:
+            if depth > 5:
+                raise BusinessError(422, '目录最多支持五层')
+            walk(node.get('children') or [], depth + 1)
+
+    for doc in after:
+        try:
+            check_front_pages({**doc, 'directory': doc.get('directory') or []})
+        except ValueError as error:
+            raise BusinessError(422, str(error)) from error
+        walk(doc.get('directory') or [])
+
+
 def user_save_path(row):
     return artifact_store.artifact_dir(row['artifact_id'], row) / 'user-save.json'
 

@@ -7,7 +7,7 @@ import unicodedata
 from .outline_reconciliation import is_response_checklist
 
 _CREDIT_SITE = re.compile(r'信用中国|creditchina\.gov\.cn', re.I)
-_QUERY_RESULT = re.compile(r'查询结果|搜索结果|未查询到|没有找到|无相关(?:记录|结果)')
+_CREDIT_RECORD = re.compile(r'公共信用信息报告|查询结果|搜索结果|未查询到|没有找到|无相关(?:记录|结果)')
 _DATE = re.compile(r'(20\d{2})[年./-](\d{1,2})[月./-](\d{1,2})(?:日)?')
 _CONTRACT = re.compile(r'合同(?:书|复印件|原件|扫描件)|(?:签订|签署).{0,12}合同')
 
@@ -68,7 +68,6 @@ def _original_text(asset, source):
 
 def mismatch(asset, proof, bidder_state):
     from ..knowledge import store
-    from ..parse.image import IMAGE_EXTS
 
     if asset['company_id'] != bidder_state['company_id']:
         return '原件不属于当前投标主体'
@@ -77,9 +76,11 @@ def mismatch(asset, proof, bidder_state):
     company = bidder_state['snapshot']['company']
     name = unicodedata.normalize('NFKC', re.sub(r'\s+', '', company['name']))
     if proof['kind'] == 'credit_screenshot':
-        if (source.suffix.lower() not in IMAGE_EXTS or not text or name not in text
-                or not _CREDIT_SITE.search(text) or not _QUERY_RESULT.search(text)):
-            return '原件无法证实为当前投标主体的信用中国查询结果截图'
+        # The original may be a Word document, image or PDF; insertion preserves
+        # Word content and images, and renders every PDF page in order.
+        if (not text or name not in text
+                or not _CREDIT_SITE.search(text) or not _CREDIT_RECORD.search(text)):
+            return '原件无法证实为当前投标主体的信用中国查询结果或公共信用信息报告'
         return ''
     if (asset.get('doc_type') != 'contract_case' or not text or name not in text
             or '合同' not in text or any(word not in text for word in proof['keywords'])):
