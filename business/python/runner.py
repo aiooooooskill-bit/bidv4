@@ -31,8 +31,9 @@ def schemas():
 def state(tid):
     task=page_flow.require_task(tid);d=page_flow.directory(tid);work=artifact_store.work_dir(tid)
     versions=page_flow.input_versions(tid)
-    from app.services import lots
-    return {'task':task_stage.enrich([task])[0],'lot':lots.info(tid),'lot_kind':lots.package_kind(tid),'lot_candidates':lots.candidates(tid),'lot_selection':lots.selection(tid),'files':page_flow.files(tid),'directory':d,'source_selection':page_flow.source_selection(tid),'body_files':[p.relative_to(work).as_posix() for p in work.joinpath('body').rglob('*.docx')], **build_state.snapshot(tid,versions), 'bidder':__import__('app.services.bidder',fromlist=['status']).status(tid), 'review':review.snapshot(tid), 'input_versions':versions}
+    from app.services import lots, directory_update
+    build=build_state.snapshot(tid,versions)
+    return {'directory_update':directory_update.snapshot(tid,{s['path'] for s in build['body_sections']}), 'task':task_stage.enrich([task])[0],'lot':lots.info(tid),'lot_kind':lots.package_kind(tid),'lot_candidates':lots.candidates(tid),'lot_selection':lots.selection(tid),'files':page_flow.files(tid),'directory':d,'source_selection':page_flow.source_selection(tid),'body_files':[p.relative_to(work).as_posix() for p in work.joinpath('body').rglob('*.docx')], **build, 'bidder':__import__('app.services.bidder',fromlist=['status']).status(tid), 'review':review.snapshot(tid), 'input_versions':versions}
 
 def tool_context():
     runctx.set_run(request.get('session_id',''),request.get('call_id',''),request.get('task_id'),request.get('read_id'))
@@ -47,6 +48,17 @@ async def dispatch():
         from app.services.asset_usage import record_read
         record_read(args['task_id'],args['session_id'],args['asset']);return {'ok':True}
     if op=='schemas':return schemas()
+    if op=='discard_directory_update':
+        from app.services.directory_update import discard
+        from app.services.edit_guard import require_idle
+        require_idle(args['task_id'])
+        with artifact_store.write_lock():
+            discard(args['task_id'], args['version'])
+        return state(args['task_id'])
+    if op=='prepare_directory_update':
+        from app.services.directory_update import prepare
+        prepare(args['task_id'], args['version'])
+        return state(args['task_id'])
     if op in ('outline_begin','outline_status'):
         from app.services import outline_contract
         tid=args['task_id']

@@ -79,7 +79,7 @@ export async function apply(ctx){
     finally{for(const child of acquired)runtime.release(child);runtime.release(parent)}return;
    }
    if((match=path.match(/^\/tasks\/([^/]+)$/))&&method==='PATCH'){const tid=match[1];runtime.admit(tid,'当前项目正在提交');try{await runtime.idleState(tid);send(res,await business(scope.ctx,'route',{method,path,body}))}finally{runtime.release(tid)}return}
-   if((match=path.match(/^\/page-flow\/([^/]+)(?:\/(action|sources|checks|export|stop|answer|workflow|workflow-plan|accept-section|review-input))?$/))){
+   if((match=path.match(/^\/page-flow\/([^/]+)(?:\/(action|sources|checks|export|stop|answer|workflow|workflow-plan|accept-section|discard-directory-update|review-input))?$/))){
     const [,tid,operation]=match;
     if(operation==='workflow-plan'&&method==='GET'){send(res,await runtime.workflows.plan(tid));return}
     if(!operation&&method==='GET'){send(res,await runtime.state(tid));return}
@@ -92,6 +92,7 @@ export async function apply(ctx){
     if(operation==='answer'&&method==='POST'){const result=await runtime.answer(tid,body.session_id,body);const workflow=await runtime.workflows.snapshot(tid);if(workflow?.state==='needs_input')void runtime.workflows.continueAfterAnswer(tid).catch(e=>console.error(e.message));send(res,result);return}
     if(operation==='checks'&&method==='GET'){send(res,await business(scope.ctx,'checks',{}, {taskId:tid,signal:controller.signal}));return}
     if(operation==='accept-section'&&method==='POST'){const state=await runtime.assertIdle(tid);if(body.input_version!==state.input_versions.revise)throw new BusinessError(409,'章节依据已变化，请读取最新内容');send(res,await business(scope.ctx,'accept_section',{task_id:tid,volume:body.volume,title:body.title}));return}
+    if(operation==='discard-directory-update'&&method==='POST'){await runtime.assertIdle(tid);if(typeof body.version!=='string')throw new BusinessError(422,'缺少目录更新计划版本');send(res,await business(scope.ctx,'discard_directory_update',{task_id:tid,version:body.version}));return}
     if(operation==='export'&&method==='POST'){const state=await runtime.assertIdle(tid);if(state.lot&&!state.lot.current)throw new BusinessError(409,'共享招标原文或解读已变化，不能合册');if(body.input_version!==state.input_versions.revise)throw new BusinessError(409,'合册依据已变化，请刷新页面后继续');send(res,await business(scope.ctx,'export',{}, {taskId:tid,signal:controller.signal}));return}
     throw new BusinessError(405,'操作不支持');
    }

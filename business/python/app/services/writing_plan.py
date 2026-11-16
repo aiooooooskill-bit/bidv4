@@ -147,7 +147,7 @@ def issues(tid, content, *, preflight=True):
         return [str(error)]
     authoritative = {}
     for path, section in sections.items():
-        finance = [requirements[key] for key in section['requirement_ids']
+        finance = [requirements[key] for key in (*section['requirement_ids'], *section.get('merged_requirement_ids', ()))
                    if requirements.get(key, {}).get('类型') == '财报']
         if finance:
             year = section['accounting_year']
@@ -301,7 +301,7 @@ def publication_requirements(tid):
 
 
 def publication_gaps(mandatory, rows, section):
-    if mandatory.isdisjoint(section['requirement_ids']):
+    if mandatory.isdisjoint((*section['requirement_ids'], *section.get('merged_requirement_ids', ()))):
         return []
     return [row['缺口'] for row in rows if row['缺口'] != '—'
             and row['用途'] in ('原件证明', '格式件', '技术整章', '用户授权撰写')]

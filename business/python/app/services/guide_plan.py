@@ -107,6 +107,7 @@ def _sections(tid):
         base = {'章节路径': section['path'], '招标依据': section['evidence'], '要求年度': section['accounting_year'] or '—',
                 '必要适配': '—', '缺口': '—'}
         entry = {'section': section['path'], 'title': title, 'base': base, 'rows': None, 'candidates': {}, 'obligations': list(ledger[section['path']])}
+        entry['rewrite'] = rewrite_brief(section)
         template = templates.get(key)
         cited = next(iter(citation_ranges(template['依据'], sources, {'file': None})), None) if template else None
         proofs = delivery_materials.proof_rules(ledger[section['path']])
@@ -148,11 +149,28 @@ def _sections(tid):
             entry['need'] = '撰写素材'
             for name in _candidates(title + ' ' + source_text(section['evidence']), blocks):
                 entry['candidates'][name] = blocks[name]
+            if section.get('rewrite_request'):
+                # 用户在删除章节时填写的重写指令即对本章的撰写授权；素材不适用时按指令撰写，不硬套无关素材。
+                entry['candidates'][AUTHORED] = {'id': AUTHORED, 'title': AUTHORED, 'note': '按用户重写指令撰写本章（用户授权撰写）'}
         entry['returned'] = returned.get(section['path'], {})
         entry['candidates'] = {name: item for name, item in entry['candidates'].items()
                                if item['id'] not in entry['returned']}
         result.append(entry)
+    from .directory_update import preserved_guide_rows
+    preserved = preserved_guide_rows(tid)
+    for entry in result:
+        if entry['section'] in preserved:
+            entry['rows'] = preserved[entry['section']]
     return result
+
+
+AUTHORED = '按重写指令撰写'
+
+
+def _authored_rows(entry):
+    request = (entry['rewrite'] or {}).get('request', '')
+    return [{**entry['base'], '用途': '用户授权撰写', '材料': '—', '采用范围': '—',
+             '必要适配': '按用户重写指令撰写：' + request}]
 
 
 def _block_rows(base, block):
@@ -182,6 +200,15 @@ def _gap(entry):
              '缺口': '缺少' + (expected or f"{entry['title']}{'原件' if proof else '的适用素材'}")}]
 
 
+def rewrite_brief(section):
+    """Requirements of chapters the user deleted into this one, plus the user's own rewrite request."""
+    merged = [{key: item[key] for key in ('目录名称', '要求编号', '依据', '节点概述') if item.get(key)}
+              for item in section.get('merged_requirements') or []]
+    brief = {**({'request': section['rewrite_request']} if section.get('rewrite_request') else {}),
+             **({'merged_requirements': merged} if merged else {})}
+    return brief or None
+
+
 def candidates(tid):
     listed = []
     entries = _sections(tid)
@@ -202,6 +229,8 @@ def candidates(tid):
             item['evidence_conditions'] = entry['proofs']
         if entry['returned']:
             item['returned'] = entry['returned']
+        if entry['rewrite']:
+            item['rewrite'] = entry['rewrite']
     return {'sections': listed,
             'next': '仅提交要采用的候选，未选章节登记缺口。指引已保存时，只重新提交已退回的章节。'}
 
@@ -269,8 +298,11 @@ def plan(tid, session, choices):
             elif entry['need'] == '公司原件':
                 rows.extend({**entry['base'], '用途': '原件证明', '材料': item['id'], '采用范围': '整件'} for item in picked)
             else:
+                if any(item['id'] == AUTHORED for item in picked):
+                    rows.extend(_authored_rows(entry))
                 for block in picked:
-                    rows.extend(_block_rows(entry['base'], block))
+                    if block['id'] != AUTHORED:
+                        rows.extend(_block_rows(entry['base'], block))
         except (ValueError, OSError) as error:
             blocked.append(f'{path}：{error}')
     if blocked:
@@ -287,8 +319,13 @@ def plan(tid, session, choices):
     if problems:
         return {'saved': False, 'issues': problems}
     header = '| ' + ' | '.join(writing_plan.COLUMNS) + ' |\n|' + '---|' * len(writing_plan.COLUMNS)
-    content = '# 写作指引\n\n## 逐章选材计划\n\n' + header + '\n' + '\n'.join(
-        ROW.format(**{column: _cell(row[column]) for column in writing_plan.COLUMNS}) for row in rows) + '\n'
+    previous_file = artifact_store.work_dir(tid) / 'body/写作指引.md'
+    if build_state.read(tid).get('directory_update') and previous_file.is_file():
+        from .directory_update import render_guide
+        content = render_guide(previous_file.read_text(), rows)
+    else:
+        content = '# 写作指引\n\n## 逐章选材计划\n\n' + header + '\n' + '\n'.join(
+            ROW.format(**{column: _cell(row[column]) for column in writing_plan.COLUMNS}) for row in rows) + '\n'
     problems = build_state.save_planned_guide(tid, session, record['action_id'], content, corrected=returned)
     if problems:
         return {'saved': False, 'blocked': True, 'issues': problems}

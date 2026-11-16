@@ -14,6 +14,8 @@ export interface EditNode {
   交付形态?: string
   归位理由?: string
   节点概述?: string
+  整合要求?: Array<{目录名称:string;要求编号?:string[];依据?:string;节点概述?:string}>
+  重写要求?: string
   要求编号?: string[]
   会计年度?: string
   _id?: string

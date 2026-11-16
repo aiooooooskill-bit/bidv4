@@ -211,7 +211,7 @@ export async function apply(ctx){
    writingRuns.add(key);
    if(writingRuns.size>256)writingRuns.delete(writingRuns.values().next().value);
    const ready=new Set(initial.sections.filter(s=>s.status==='ready').map(s=>s.path));
-   const pending=initial.sections.filter(s=>!s.generated_checklist&&(record.section_paths.includes(s.path)||(record.kind==='build'&&s.reselect))&&!ready.has(s.path)).map(s=>s.path);
+   const pending=initial.sections.filter(s=>!s.generated_checklist&&(record.section_paths.includes(s.path)||(record.kind==='build'&&!record.directory_update_version&&s.reselect))&&!ready.has(s.path)).map(s=>s.path);
    const active=new Map(), results=[];
    const capacity=Math.max(1,ctx.subagents.config.maxActiveSubagents.get());
    async function launch(path){

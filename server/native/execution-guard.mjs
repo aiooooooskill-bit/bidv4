@@ -256,6 +256,7 @@ export function installExecutionGuard(ctx,{structureWritten,analysisWritten,prep
    }else if(exec.name==='docx_format_rule'){
     if(exec.agent!==agent||!['guide','build'].includes(record.kind))throw new BusinessError(409,'项目格式规则仅由写作指引或完整制作的主线程核对招标依据后设置');
    }else if(exec.name==='docx_section_repartition'){
+    if(record.directory_update_version)throw new BusinessError(409,'目录增量制作只更新已列出的新增与重写章节，不能归集或改动保留正文');
     if(record.kind!=='build'||exec.agent!==agent||!prepared)throw new BusinessError(409,'既有正文归集仅由完整制作的主线程在准备就绪后执行');
     const path=normalizeWorkPath(exec.arguments.path);
     if(!path.startsWith('body/')||!path.endsWith('.docx'))throw new BusinessError(422,'章节路径须为 body/ 开头、.docx 结尾的完整路径');
@@ -273,7 +274,7 @@ export function installExecutionGuard(ctx,{structureWritten,analysisWritten,prep
     if(!path.startsWith('body/')||!path.endsWith('.docx'))throw new BusinessError(422,'章节路径须为 body/ 开头、.docx 结尾的完整路径');
     if(relative.startsWith('work/'))throw new BusinessError(422,(exec.name==='validate_body'?'validate_body.section':'DOCX 工具路径')+' 应使用相对 work/ 的路径，如 body/章节.docx，不要添加 work/ 前缀');
     const validationOnly=exec.name==='validate_body'&&record.kind==='build'&&state.body_sections.some(s=>s.path===path);
-    if(!record.section_paths.includes(path)&&!validationOnly&&!(record.kind==='build'&&section?.reselect&&child&&assigned.section_paths.includes(path)))throw new BusinessError(409,'路径不属于本次指定章节，请逐字使用清单中的完整路径（包含 body/）：'+record.section_paths.join('、')+'；其他章节未改动');
+    if(!record.section_paths.includes(path)&&!validationOnly&&!(record.kind==='build'&&!record.directory_update_version&&section?.reselect&&child&&assigned.section_paths.includes(path)))throw new BusinessError(409,'路径不属于本次指定章节，请逐字使用清单中的完整路径（包含 body/）：'+record.section_paths.join('、')+'；其他章节未改动');
     if(child&&!assigned.section_paths.includes(path))throw new BusinessError(409,'仅允许操作该写手已分配章节，其他写手章节未改动');
     const target=await ctx.fs.resolve(join(cwd,'work',path),{cwd});
     const work=await ctx.fs.resolve(join(cwd,'work'),{cwd});
@@ -298,6 +299,7 @@ export function installExecutionGuard(ctx,{structureWritten,analysisWritten,prep
     await business(ctx,'check_preparation_write',{task_id:tid,stage,content},{signal:exec.signal});
    }else if(exec.name==='return_guide_material'){
     if(child||!['guide','body','build'].includes(record.kind)||latest.end_seq!=null)throw new BusinessError(409,'选材仅由当前制作主线程退回');
+    if(record.directory_update_version&&!record.section_paths.includes(normalizeWorkPath(exec.arguments.section)))throw new BusinessError(409,'目录增量制作不能退回保留章节的既有选材');
    }else if(exec.name==='plan_guide'){
     if(child||!['guide','body','build'].includes(record.kind)||latest.end_seq!=null)throw new BusinessError(409,'写作指引仅由当前制作主线程按候选提交');
     const result=await next();

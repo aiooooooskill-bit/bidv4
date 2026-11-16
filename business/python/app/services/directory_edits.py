@@ -1,4 +1,4 @@
-"""人工目录保存：保留明确的章节改名关系，保存即成为制作依据。"""
+"""人工目录保存：改名只换显示标题，章节标识与正文文件不变；保存即成为制作依据。"""
 import json
 import hashlib
 import unicodedata
@@ -6,19 +6,11 @@ from contextlib import contextmanager
 from tempfile import mkdtemp
 from pathlib import Path
 
-from pydantic import BaseModel
-
 from .. import artifact_store
 from ..tools.body_contract import document_name, multi_volume, volume_key, sanitize_name, section_identity
 from ..work_paths import resolve_work_path
 from . import build_state
 from .errors import BusinessError
-
-
-class SectionRename(BaseModel):
-    volume: str
-    from_title: str
-    to_title: str
 
 
 def validate_edit(previous, content):
@@ -74,37 +66,19 @@ def _path_key(path):
     return unicodedata.normalize('NFC', path.casefold())
 
 
-def rename_paths(previous, content, renames, existing_paths):
-    """只使用编辑器记录的明确改名，不按相似度猜测章节归属。"""
+def rename_paths(previous, content, existing_paths):
+    """单册/多册变化时同步同一章节标识的正文路径，不按相似度猜测章节归属。"""
     before, after = _nodes(previous), _nodes(content)
     existing_keys = {_path_key(path) for path in existing_paths}
     if any(not node['目录名称'].strip() for _, node in after):
         raise BusinessError(422, '章节标题不能为空')
     result = {}
-    destinations = set()
-    for rename in renames:
-        old = [(vol, node) for vol, node in before if vol == rename.volume and section_identity(node) == rename.from_title]
-        new = [(vol, node) for vol, node in after if vol == rename.volume and section_identity(node) == rename.to_title]
-        if not old or not new:
-            raise BusinessError(409, '章节改名依据已变化，请读取最新目录后重新编辑：' + rename.from_title)
-        source = _body_path(previous, rename.volume, rename.from_title)
-        target = _body_path(content, rename.volume, rename.to_title)
-        # 同名结构父节点没有正文身份；无需移动文件，也不要求其标题唯一。
-        if all(node.get('children') for _, node in old) and not ({_path_key(source), _path_key(target)} & existing_keys):
-            continue
-        if len(old) != 1 or len(new) != 1:
-            raise BusinessError(409, '章节改名依据已变化，请读取最新目录后重新编辑：' + rename.from_title)
-        if _path_key(source) in {_path_key(path) for path in result} or _path_key(target) in destinations:
-            raise BusinessError(422, '章节文件名重复，请调整标题：' + rename.to_title)
-        result[source] = target
-        destinations.add(_path_key(target))
-    # 单册/多册变化也按未改名的同册同名节点同步目录，已有父节点正文一并保留。
-    renamed = {(r.volume, r.from_title) for r in renames}
+    # 单册/多册变化按同册同标识节点同步目录，已有父节点正文一并保留。
     for volume, node in before:
         title = section_identity(node)
         if node.get('children') and _path_key(_body_path(previous, volume, title)) not in existing_keys:
             continue
-        if (volume, title) not in renamed and any(vol == volume and section_identity(n) == title for vol, n in after):
+        if any(vol == volume and section_identity(n) == title for vol, n in after):
             source, target = _body_path(previous, volume, title), _body_path(content, volume, title)
             if source != target:
                 result[source] = target
@@ -124,7 +98,7 @@ def rename_paths(previous, content, renames, existing_paths):
 
 
 @contextmanager
-def preserve_bodies(tid, previous, content, renames):
+def preserve_bodies(tid, previous, content):
     """调用方持发布锁；改名支持互换，异常时还原文件及制作记录。"""
     root = artifact_store.work_dir(tid)
     state_file = root / 'body/.build-state.json'
@@ -132,7 +106,7 @@ def preserve_bodies(tid, previous, content, renames):
     state = build_state.read(tid)
     owned = set().union(*(state.get(key, {}) for key in ('sections', 'pending_sections', 'asset_dependencies', 'section_titles')))
     existing = owned | {path.relative_to(root).as_posix() for path in (root / 'body').rglob('*.docx') if path.is_file()}
-    mapping = rename_paths(previous, content, renames, existing)
+    mapping = rename_paths(previous, content, existing)
     mapped_paths = {_path_key(source): target for source, target in mapping.items()}
     existing_keys = {_path_key(path) for path in existing}
     source_keys = {_path_key(path) for path in mapping}
@@ -157,12 +131,6 @@ def preserve_bodies(tid, previous, content, renames):
         for key in ('sections', 'pending_sections', 'asset_dependencies', 'section_titles'):
             if key in state:
                 state[key] = {mapped_paths.get(_path_key(path), path): value for path, value in state[key].items()}
-        for rename in renames:
-            target = _body_path(content, rename.volume, rename.to_title)
-            if (root / target).is_file():
-                titles = state.setdefault('section_titles', {}).setdefault(target, [])
-                if rename.from_title not in titles:
-                    titles.append(rename.from_title)
         before_labels = {(vol, section_identity(node)): node['目录名称'] for vol, node in _nodes(previous)}
         label_changed = False
         for volume, node in _nodes(content):
@@ -175,7 +143,7 @@ def preserve_bodies(tid, previous, content, renames):
                     if old_title not in titles:
                         titles.append(old_title)
                         label_changed = True
-        if mapping or renames or label_changed:
+        if mapping or label_changed:
             build_state.save(tid, state)
         yield
     except BaseException:

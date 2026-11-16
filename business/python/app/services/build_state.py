@@ -39,10 +39,19 @@ def sections(tid):
     details = {document_name(doc): dict(node_details(doc.get('directory') or [])) for doc in content['response_documents']}
     for vol, title, delivery in body_nodes_for_task(tid, content):
         path = 'body/' + (volume_key(vol) + '/' if multi_volume(content) else '') + sanitize_name(title) + '.docx'
-        if title != '目录' and (delivery != '目录容器' or (artifact_store.work_dir(tid) / path).is_file() or path in owned):
-            node, requirements = details[vol][title]
+        node, requirements = details[vol][title]
+        merged = node.get('整合要求') or []
+        if title != '目录' and (delivery != '目录容器' or merged or (artifact_store.work_dir(tid) / path).is_file() or path in owned):
+            # 删除章节时用户选择“并入上级重写”：被删章节的要求随节点保存，由本章逐项响应。
+            evidence = str(node.get('依据') or '').strip() or '—'
+            if merged:
+                refs = [ref for ref in str(node.get('依据') or '').split('；') if ref.strip()]
+                refs += [ref for item in merged for ref in str(item.get('依据') or '').split('；') if ref.strip() and ref not in refs]
+                evidence = '；'.join(refs) or '—'
             result.append({'volume': vol, 'title': title, 'display_title': node['目录名称'], 'path': path,
-                           'evidence': str(node.get('依据') or '').strip() or '—', 'requirement_ids': requirements, 'accounting_year': node.get('会计年度'),
+                           'evidence': evidence, 'requirement_ids': requirements, 'accounting_year': node.get('会计年度'),
+                           'merged_requirement_ids': tuple(dict.fromkeys(key for item in merged for key in item.get('要求编号') or [])),
+                           'merged_requirements': merged, 'rewrite_request': str(node.get('重写要求') or '').strip(),
                            'delivery': delivery})
     from .delivery_materials import generated_checklist
     from .outline_contract import published_ledger
@@ -78,22 +87,23 @@ def section_deliverables(tid, items=None):
     result = {}
     for section in (items if items is not None else sections(tid)):
         ids = section['requirement_ids']
-        placement = rows.get(ids[-1], {}) if ids else {}
+        placements = [rows.get(ids[-1], {}) if ids else {}, *(rows.get(key, {}) for key in section.get('merged_requirement_ids', ()))]
         entries = {}
-        for key in row_ids(placement):
-            item = ledger[key]
-            proof = conditions(item['title'], item['title'] + ' ' + item['note'], evidence_text(item['evidence']))
-            entries[key] = {**item, **({'proof': proof} if proof else {})}
-        if placement.get('类型') == '证明':
-            for key in re.split(outline_requirements.SCORE_SEPARATOR, placement['关联评分']):
-                score = scores.get(key)
-                if not score or score['落实方式'] != '佐证':
-                    continue
-                refs = list(citation_ranges(score['依据'], source_data, {'file': None}))
-                proof = conditions(score['评分项'], details.get(key, '') + ' ' + placement['说明'], evidence_text(refs))
-                if proof:
-                    entries[key] = {'title': score['评分项'], 'kind': '证明', 'state': '评分',
-                                    'evidence': refs, 'template': [], 'proof': proof}
+        for placement in placements:
+            for key in row_ids(placement):
+                item = ledger[key]
+                proof = conditions(item['title'], item['title'] + ' ' + item['note'], evidence_text(item['evidence']))
+                entries[key] = {**item, **({'proof': proof} if proof else {})}
+            if placement.get('类型') == '证明':
+                for key in re.split(outline_requirements.SCORE_SEPARATOR, placement['关联评分']):
+                    score = scores.get(key)
+                    if not score or score['落实方式'] != '佐证':
+                        continue
+                    refs = list(citation_ranges(score['依据'], source_data, {'file': None}))
+                    proof = conditions(score['评分项'], details.get(key, '') + ' ' + placement['说明'], evidence_text(refs))
+                    if proof:
+                        entries[key] = {'title': score['评分项'], 'kind': '证明', 'state': '评分',
+                                        'evidence': refs, 'template': [], 'proof': proof}
         result[section['path']] = entries
     return result
 
@@ -119,9 +129,9 @@ def section_basis(tid, section, *, deliverables=None):
     doc = next(d for d in content['response_documents'] if document_name(d) == section['volume'])
     # 编号和树序只影响合册；正文依据按章节内容及共享规划比对。
     root = artifact_store.work_dir(tid)
+    from . import directory_update
     shared = {'plan': selected, 'deliverables': deliverables, 'materials': writing_plan.material_basis(selected),
-              'promises': page_flow.file_hash(root / 'body/关键事实与承诺.md')
-              if (root / 'body/关键事实与承诺.md').is_file() else None}
+              'promises': directory_update.promises_basis(tid, section['path'])}
     from .asset_usage import basis as asset_basis
     from .source_usage import basis as reference_basis
     assets = asset_basis(tid,['guide','promises',section['path']])
@@ -226,6 +236,8 @@ def check_preparation_write(tid, stage, content):
         path = artifact_store.work_dir(tid) / 'body/关键事实与承诺.md'
         if path.is_file():
             previous = path.read_text(encoding='utf-8')
+            if read(tid).get('directory_update') and not content.startswith(previous):
+                raise ValueError('目录增量制作只能在已有事实与承诺末尾追加本轮事项，原文须完整保留。')
             if previous.strip() and previous.strip() not in content:
                 raise ValueError('已有关键事实与承诺须保留；如需修改，请在页面编辑并保存。')
     validate_preparation(tid, stage, content)
@@ -264,7 +276,20 @@ def save_planned_guide(tid, session, action, content, *, corrected=None):
         for path in corrected or {}:
             value.setdefault('reselect_sections', {})[path] = True
             value['returned_materials'].pop(path, None)
+        if record.get('directory_update_version'):
+            from .directory_update import preserved_guide_rows, snapshot
+            if record['directory_update_version'] != snapshot(tid)['version']:
+                return ['目录更新计划已变化']
+            from . import writing_plan
+            actual = writing_plan.parse(content)
+            for path, expected in preserved_guide_rows(tid).items():
+                signature = lambda rows: [{c: row[c] for c in writing_plan.COLUMNS} for row in rows]
+                if signature([r for r in actual if r['章节路径'] == path]) != signature(expected):
+                    return ['增量制作不能修改保留章节的写作安排：' + path]
+            value['directory_update']['prepared_guide_hash'] = page_flow.digest(content)
         _commit_guide(tid, target, content, value, session)
+        from .directory_update import rebase_retained
+        rebase_retained(tid)
     return []
 
 
@@ -310,6 +335,10 @@ def record_preparation(tid, stage, session_id=None, *, evidence_hash=None):
         if stage == 'promises' and snapshot(tid)['build_preparation']['guide'] != 'ready':
             raise ValueError('请先完成并校验当前写作指引')
         value = read(tid)
+        if stage == 'promises':
+            from .directory_update import record_promises
+            if not record_promises(tid, value, session_id):
+                value.pop('promise_prefixes', None)
         from .asset_usage import attach_reads
         from .source_usage import record_use
         record_use(tid, value, stage, [], replace=True)
@@ -477,6 +506,8 @@ def record_assembly(tid, doc, path):
         value.setdefault('assembled_volumes', {})[document_name(doc)] = {
             'basis': volume_basis(tid, doc), 'hash': page_flow.file_hash(path)}
         save(tid, value)
+        from .directory_update import complete
+        complete(tid)
 
 
 def record_volume(tid, name, artifact_id):
@@ -487,3 +518,5 @@ def record_volume(tid, name, artifact_id):
         value = read(tid)
         value.setdefault('volumes', {})[artifact_id] = {'basis': volume_basis(tid, doc), 'content_seq': row['content_seq'], 'hash': page_flow.file_hash(path)}
         save(tid, value)
+        from .directory_update import complete
+        complete(tid)

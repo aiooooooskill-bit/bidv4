@@ -248,6 +248,9 @@ def _section_context_lines(task_id: str, target: SectionTarget, revision: bool) 
     lines: list[str] = []
     exists = (artifact_store.work_dir(task_id) / rel).is_file()
     reselected = build_state.read(task_id).get('reselect_sections', {}).get(rel)
+    from .services import directory_update
+    plan = directory_update.snapshot(task_id)
+    reselected = reselected or (plan['pending'] and rel in {item['path'] for item in plan['rewritten']})
     lines.append('本节已退回并重选素材。根据更新后的指引重建本节，已有正文时用 docx_section_create 的 replace=true；程序会保存恢复点。' if reselected and exists and not revision else
                  '派发时本节文件已存在：先读取现稿，禁止重复创建。' if exists else
                  '派发时本节文件不存在；本轮为修订，请报告缺失，不创建或改写。' if revision else
@@ -263,6 +266,16 @@ def _section_context_lines(task_id: str, target: SectionTarget, revision: bool) 
         lines.append(f'本节显示标题：{display_title}。建节时 title 使用此显示标题；章节标识仅用于定位和文件路径，不写入正文。')
     if delivery:
         lines.append(f"交付形态：{delivery}")
+    section = next((s for s in build_state.sections(task_id) if s['path'] == rel), None)
+    if section:
+        from .services.guide_plan import rewrite_brief
+        brief = rewrite_brief(section)
+        if brief and brief.get('request'):
+            lines.append('用户重写要求（必须落实）：' + brief['request'])
+        for item in (brief or {}).get('merged_requirements', []):
+            lines.append('并入本章的已删除章节「' + item['目录名称'] + '」须在本章逐项响应：' +
+                         '；'.join(f'{key}：{"、".join(value) if isinstance(value, list) else value}'
+                                  for key, value in item.items() if key != '目录名称'))
     location = _source_location_line(content, vol, title)
     if location:
         lines.append(location)

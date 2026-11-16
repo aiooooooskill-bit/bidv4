@@ -25,6 +25,7 @@ export function BuildWorkspace({toolbarTarget,tid,flow,input,artifacts,disabled,
  const noticeIdentity=selectedBody?JSON.stringify([tid,selected,selectedBody,flow.input_versions.revise]):null;
  const [acceptedSection,setAcceptedSection]=useState<string|null>(null),[accepting,setAccepting]=useState(false);
  const [regenerate,setRegenerate]=useState<Selection|null>(null);
+ const [discardOpen,setDiscardOpen]=useState(false),[discarding,setDiscarding]=useState(false);
  const total=flow.body_sections.length,generated=flow.body_sections.filter(s=>flow.body_files.includes(s.path)).length,unfinished=flow.body_sections.filter(s=>s.status==='draft').length;
  const affected=flow.body_sections.filter(s=>s.status==='stale'||s.status==='unverified');
  const volumes=artifacts.filter(a=>a.kind==='tender.volume'),volume=volumes.find(a=>a.artifact_id===volumeId);
@@ -40,6 +41,7 @@ export function BuildWorkspace({toolbarTarget,tid,flow,input,artifacts,disabled,
  const locked=disabled||hasDirty,prepared=flow.build_preparation?.guide==='ready'&&flow.build_preparation?.promises==='ready';
  const preparationNeeded=([{key:'guide',label:'写作指引',file:guide},{key:'promises',label:'关键事实与承诺',file:promises}] as const).filter(stage=>flow.build_preparation?.[stage.key]!=='ready');
  const stalePreparation=['guide','promises'].filter(stage=>flow.build_preparation?.[stage as 'guide'|'promises']==='stale');
+ const update=flow.directory_update?.pending?flow.directory_update:null;
  const complete=deliveryReady(flow);
  const execution=['outline','guide','promises','body','revise','build'].includes(flow.execution?.kind??'')?flow.execution:null;
  const failed=execution?.state==='failed'&&!execution.resolved,failedLabel=(actionNames[execution?.kind??'']??'本轮执行')+'未完成';
@@ -68,6 +70,17 @@ export function BuildWorkspace({toolbarTarget,tid,flow,input,artifacts,disabled,
  useEffect(()=>{if(selected&&!section){setSelected(null);setVolumeId(null)}},[selected,section]);
  const pick=(volume:string,title:string)=>{setSelected({volume,title});setVolumeId(null);setOrphan(null)};
  const accept=async()=>{if(!selected||locked||!prepared||accepting)return;setAccepting(true);try{await request(`/page-flow/${tid}/accept-section`,json('POST',{...selected,input_version:flow.input_versions.revise}));setAcceptedSection(noticeIdentity);clearNotice(tid+':accept-section');await onChanged()}catch(e){reportError(e,{id:tid+':accept-section',scope:tid,title:'章节依据确认未完成'})}finally{setAccepting(false)}};
+ const discardUpdate=async()=>{if(!update||locked||discarding)return;setDiscarding(true);try{await request(`/page-flow/${tid}/discard-directory-update`,json('POST',{version:update.version}));clearNotice(tid+':discard-directory-update');setDiscardOpen(false);await onChanged()}catch(e){reportError(e,{id:tid+':discard-directory-update',scope:tid,title:'退出按新目录制作未完成'})}finally{setDiscarding(false)}};
+ useEffect(()=>{
+  const id=tid+':directory-update';
+  if(!update){clearNotice(id);return}
+  const groups=[['新增',update.added],['重写',update.rewritten],['移除',update.removed],['仅调整编排',update.structural]] as const;
+  putNotice({id,scope:tid,kind:'warning',title:'目录已调整，可按新目录重新制作',
+   message:`保留正文 ${update.retained.length} 章 · 新增 ${update.added.length} 章 · 重写 ${update.rewritten.length} 章 · 移除 ${update.removed.length} 章。点击「按新目录重新制作」，自动同步写作指引与已确认承诺，只更新变更范围并重新合册。`,
+   detail:groups.filter(([,items])=>items.length).map(([label,items])=>label+'：\n'+items.map(item=>'· '+item.title+(item.reason?'：'+item.reason:'')).join('\n')).join('\n\n')||undefined,
+   version:update.version,action:{label:'改按完整流程制作',run:()=>setDiscardOpen(true)}});
+ },[tid,update?.version,update?.pending]);
+ useEffect(()=>()=>clearNotice(tid+':directory-update'),[tid]);
  const openAction=(kind:NonNullable<typeof action>)=>{setInstruction('');setAction(kind)};
  const confirmRegenerate=async()=>{if(!regenerate||locked||busy||stalePreparation.length)return;if(await execute('body',[regenerate],{instruction:'重新生成当前章，按当前目录、写作指引与关键事实与承诺重写本章；仅重写此章，保留其他正文。'}))setRegenerate(null)};
  const stateLabel=syncing?'正在同步执行状态…':running?phase:complete?'标书已制作':failed?failedLabel:execution?.state==='stopped'?'已停止':execution?.resolved?(actionNames[execution.kind]??'本轮成果')+'已就绪':execution?.state==='completed'?'本轮已结束':'待开始';
@@ -77,7 +90,7 @@ export function BuildWorkspace({toolbarTarget,tid,flow,input,artifacts,disabled,
  </>});
  const tabs=<div className="bp-tabs">{[['directory','目录与章节'],['guide','写作指引'],['promises','关键事实与承诺']].map(([key,label])=><button className="bp-tab" data-active={tab===key} key={key} onClick={()=>{if(tab!==key)navigate(()=>setTab(key))}}>{label}</button>)}</div>;
  const toolbar=<><button className="bp-btn" disabled={locked||!flow.analysis_current} title={!flow.analysis_current?'请先完成招标解读':undefined} onClick={()=>setOutlineOpen(true)}>{flow.directory?'智能调整目录':'智能生成目录'}</button>
-   <button className="bp-btn" data-kind="primary" disabled={locked||!flow.bidder?.confirmed||flow.bidder?.stale||!flow.directory||!total||complete||!!stalePreparation.length} onClick={()=>void execute('build',[])}>{complete?'标书已制作':generated?'继续制作标书':'开始制作标书'}</button>
+   <button className="bp-btn" data-kind="primary" disabled={locked||!flow.bidder?.confirmed||flow.bidder?.stale||!flow.directory||!total||complete||(!!stalePreparation.length&&!update)} onClick={()=>void (update?execute('build',[],{directory_update_version:update.version}):execute('build',[]))}>{update?'按新目录重新制作':complete?'标书已制作':generated?'继续制作标书':'开始制作标书'}</button>
    <button className="bp-btn" disabled={locked||!generated} onClick={()=>void exportVolume()}>合册导出</button>
  </>;
  return <>
@@ -97,7 +110,7 @@ export function BuildWorkspace({toolbarTarget,tid,flow,input,artifacts,disabled,
      <button className="bp-btn" disabled={locked||!selectedBody||!prepared} title={reviseReason} aria-describedby={!prepared?`chapter-preparation-${tid}`:undefined} onClick={()=>openAction('revise')}>修改当前章</button>
     </>:null}
    </div>
-   {!volumeId&&!orphan&&!prepared&&(selectedBody||stalePreparation.length>0)?<section className="chapter-preparation" id={`chapter-preparation-${tid}`} aria-label="写作准备">
+   {!update&&!volumeId&&!orphan&&!prepared&&(selectedBody||stalePreparation.length>0)?<section className="chapter-preparation" id={`chapter-preparation-${tid}`} aria-label="写作准备">
     {preparationNeeded.map(stage=><div className="chapter-preparation-item" key={stage.key}><div><strong>{stage.label}</strong><span>{!stage.file?'尚未生成':flow.build_preparation[stage.key]==='stale'?flow.build_preparation_changes?.[stage.key]?.join('；')||'依据已变化，请核对并保存':'已有文件，请核对并保存'}</span>{stage.key==='promises'&&flow.build_preparation.guide!=='ready'?<small>请先完成写作指引</small>:null}</div><button className="bp-btn" disabled={locked||(!stage.file&&stage.key==='promises'&&flow.build_preparation.guide!=='ready')} onClick={()=>stage.file?navigate(()=>setTab(stage.key)):openAction(stage.key)}>{stage.file?'核对':'补齐'}{stage.label}</button></div>)}
    </section>:null}
 
@@ -112,6 +125,7 @@ export function BuildWorkspace({toolbarTarget,tid,flow,input,artifacts,disabled,
    {form}
   </div></aside>:null}</div>
   {outlineOpen?<OutlineOptionsDialog value={flow.directory?.content} busy={busy} onClose={()=>setOutlineOpen(false)} onSubmit={options=>execute('outline',[],{...options,instruction:flow.directory?'按当前已保存目录调整，保留人工编排；只调整符合当前目标篇幅和编号设置所必需的内容。':''})}/>:null}
+  <Modal open={discardOpen} onClose={()=>{if(!discarding)setDiscardOpen(false)}} label="改按完整流程制作" role="alertdialog" width="520px"><div className="bp-confirm-dialog"><h2>改按完整流程制作</h2><p>将退出“按新目录重新制作”，不再限定只更新变更章节。之后按原有流程：在写作指引、关键事实与承诺页签核对并保存，再继续制作标书。已有正文和已移入历史的旧章节文件都保留。</p><div className="workflow-actions"><button className="bp-btn" disabled={discarding} onClick={()=>setDiscardOpen(false)}>取消</button><button className="bp-btn" data-kind="primary" disabled={locked||running||discarding} onClick={()=>void discardUpdate()}>{discarding?'处理中…':'确认改用完整流程'}</button></div></div></Modal>
   <Modal open={!!regenerate} onClose={()=>{if(!busy)setRegenerate(null)}} label="重新生成当前章" role="alertdialog" width="520px"><div className="outline-options"><h2>重新生成当前章</h2><p>将按当前目录、写作指引和关键事实与承诺，重写《{regenerate?displaySection(regenerate):''}》（{regenerate?.volume}）的全部正文，可能覆盖本章的人工修改。其他章节保持不变。</p><div className="dialog-actions"><button className="bp-btn" data-modal-autofocus disabled={busy} onClick={()=>setRegenerate(null)}>取消</button><button className="bp-btn" data-kind="primary" disabled={locked||busy||!!stalePreparation.length} onClick={confirmRegenerate}>{busy?'正在提交…':'确认重新生成'}</button></div></div></Modal>
   <Modal open={!!action} onClose={()=>{if(!busy)setAction(null)}} label={action==='revise'?'修改当前章':action==='guide'?'生成写作指引':'生成承诺清单'} width="600px"><div className="outline-options"><h2>{action==='revise'?'修改当前章':action==='guide'?'生成写作指引':'生成承诺清单'}</h2><label>{action==='revise'?'修改要求':'补充要求（选填）'}<textarea data-modal-autofocus aria-label="本次操作要求" value={instruction} disabled={busy} rows={6} onChange={e=>setInstruction(e.target.value)} placeholder={action==='promises'?'填写已经确定的具体承诺值；缺失项将在制作时集中询问。':'填写本次写作或修改要求。'}/></label><div className="dialog-actions"><button className="bp-btn" disabled={busy} onClick={()=>setAction(null)}>取消</button><button className="bp-btn" data-kind="primary" disabled={locked||busy||(action==='revise'&&!instruction.trim())} onClick={async()=>{if(action&&await execute(action,action==='revise'&&selected?[selected]:[],{instruction}))setAction(null)}}>确认{action==='revise'?'修改':'生成'}</button></div></div></Modal>
  </>;

@@ -1,9 +1,17 @@
 // The action receipt describes a past attempt; current files describe delivery.
 export function deliveryReady(flow) {
-  return !!flow.directory && !!flow.body_sections.length &&
+  return !flow.directory_update?.pending && !!flow.directory && !!flow.body_sections.length &&
     flow.body_sections.every(s=>s.status==='ready' && flow.body_files.includes(s.path)) &&
     flow.build_preparation.guide==='ready' && flow.build_preparation.promises==='ready' &&
     !!flow.volume_states.length && flow.volume_states.every(v=>v.status==='ready');
+}
+
+export function buildSectionPaths(flow) {
+  const update=flow.directory_update?.pending?flow.directory_update:null;
+  const changed=new Set(update?[...update.added,...update.rewritten].map(section=>section.path):[]);
+  return flow.body_sections.filter(section=>!section.generated_checklist&&(
+    section.status==='missing'||section.status==='draft'||changed.has(section.path)||(!update&&section.reselect)
+  )).map(section=>section.path);
 }
 
 export const actionNames={discover:'采购包识别',analyse:'招标解读',outline:'投标目录',guide:'写作指引',promises:'关键事实与承诺',body:'章节生成',revise:'章节修改',build:'制作与合册',review:'标书审查'};

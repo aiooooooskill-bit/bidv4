@@ -53,10 +53,11 @@ export function syncExecutionNotices(tid:string,flow:Flow){
   else clearNotice(sourceNoticeId);
   const reviewId=tid+':review-stale';
   if(flow.review.status==='stale')putNotice({id:reviewId,scope:tid,kind:'warning',title:'审查报告待更新',message:'文件或招标依据已变化，当前报告属于此前版本，请重新审核。',version:flow.input_versions.review});else clearNotice(reviewId);
-  const affected=flow.body_sections.filter(section=>flow.body_files.includes(section.path)&&['stale','unverified'].includes(section.status));
+  const directoryUpdate=!!flow.directory_update?.pending;
+  const affected=directoryUpdate?[]:flow.body_sections.filter(section=>flow.body_files.includes(section.path)&&['stale','unverified'].includes(section.status));
   const bodyId=tid+':body-stale';
   if(affected.length)putNotice({id:bodyId,scope:tid,kind:'warning',title:'正文依据待核对',message:affected.length+'章现有Word正文的编写依据待核对。请逐章核对后保留，或按需重新生成；已有内容保留。',detail:affected.map(section=>section.display_title??section.title).join('、'),version:flow.input_versions.revise});else clearNotice(bodyId);
-  const preparationId=tid+':preparation-stale',preparation=([{key:'guide',label:'写作指引'},{key:'promises',label:'关键事实与承诺'}] as const).filter(stage=>flow.build_preparation[stage.key]==='stale'||flow.body_files.length>0&&flow.build_preparation[stage.key]!=='ready');
+  const preparationId=tid+':preparation-stale',preparation=directoryUpdate?[]:([{key:'guide',label:'写作指引'},{key:'promises',label:'关键事实与承诺'}] as const).filter(stage=>flow.build_preparation[stage.key]==='stale'||flow.body_files.length>0&&flow.build_preparation[stage.key]!=='ready');
   if(preparation.length)putNotice({id:preparationId,scope:tid,kind:'warning',title:'制作准备待核对',message:'请补齐或核对保存'+preparation.map(stage=>stage.label).join('、')+'后，再修改正文。',version:flow.input_versions.revise});else clearNotice(preparationId);
   if(deliveryReady(flow))clearNotice(tid+':export');
   const current=flow.execution;

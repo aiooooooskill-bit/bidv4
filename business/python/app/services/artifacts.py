@@ -7,7 +7,6 @@ from datetime import datetime, timezone
 from pydantic import BaseModel, Field
 from .. import artifact_store, contracts, db
 from .edit_guard import require_idle
-from .directory_edits import SectionRename
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec='seconds')
@@ -16,7 +15,6 @@ class ContentUpdate(BaseModel):
     content: object
     base_content_seq: int
     force: bool = False
-    renamed_sections: list[SectionRename] = Field(default_factory=list)
 
 async def list_contracts():
     return {'contracts': [{'key': c.key, 'kind': c.kind, 'schema_id': c.schema_id, 'schema_version': c.schema_version, 'cardinality': c.cardinality, 'llm_write_mode': c.llm_write_mode, 'editable': c.editable, 'default_display_name': c.default_display_name} for c in contracts.list_contracts()]}
@@ -112,14 +110,18 @@ async def update_artifact_content(aid: str, body: ContentUpdate):
         new_seq = row['content_seq'] + 1
         updated_at = _now()
         if row['kind'] == 'tender.directory':
-            from . import directory_edits, page_flow
+            from . import directory_edits, directory_update, page_flow
             previous = artifact_store.read_content_resolved(aid, row)
+            directory_update.normalize_edit(json.loads(previous), body.content)
             directory_edits.validate_edit(json.loads(previous), body.content)
+            captured = directory_update.capture(row['task_id'], json.loads(previous))
+            content_text = json.dumps(body.content, ensure_ascii=False, indent=2)
             marker = directory_edits.user_save_path(row)
             previous_marker = marker.read_text() if marker.is_file() else None
             accepted = {'content_seq': new_seq, 'content_sha256': hashlib.sha256(content_text.encode()).hexdigest(), 'input_version': page_flow.input_versions(row['task_id'])['outline'], 'saved_at': time.time_ns() / 1_000_000}
-            with directory_edits.preserve_bodies(row['task_id'], json.loads(previous), body.content, body.renamed_sections):
+            with directory_edits.preserve_bodies(row['task_id'], json.loads(previous), body.content):
                 try:
+                    directory_update.record_edit(row['task_id'], json.loads(previous), captured=captured)
                     artifact_store.replace_current_content(aid, row, content_text)
                     artifact_store._atomic_write(marker, json.dumps(accepted))
                     db.upsert_artifact_index({**row, 'content_seq': new_seq, 'updated_at': updated_at})

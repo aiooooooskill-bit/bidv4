@@ -84,6 +84,9 @@ def publish_artifact(
         def complete(meta):
             if outline_publication is not None:
                 outline_contract.record_publication(task_id, *outline_publication)
+                if not meta.get('_unchanged'):
+                    from .services import directory_update
+                    directory_update.discard(task_id)  # A regenerated outline returns to the ordinary rebuild flow.
             return meta
 
         existing = None
