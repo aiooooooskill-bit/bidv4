@@ -143,7 +143,7 @@ def _sections(tid):
             named = [item for item in entry['candidates'].values()
                      if item['id'] not in returned.get(section['path'], {})
                      and (proofs or len(names[item['id']]) >= 4 and names[item['id']] in wanted)]
-            if len(named) == 1:
+            if len(named) == 1 and section['path'] not in returned:
                 entry['rows'] = [{**base, '用途': '原件证明', '材料': named[0]['id'], '采用范围': '整件'}]
         else:
             entry['need'] = '撰写素材'
@@ -209,9 +209,27 @@ def rewrite_brief(section):
     return brief or None
 
 
-def candidates(tid):
+def _active(tid, session):
+    from . import source_evidence
+    from .errors import BusinessError
+    record = source_evidence.active(tid, session, kinds=('guide', 'body', 'build', 'revise'))
+    if record['kind'] == 'revise' and record.get('read_only'):
+        raise BusinessError(409, '本轮为只读核验，不能重新选材')
+    return record
+
+
+def candidates(tid, session):
+    # Other stages retain their existing read-only candidate listing.
+    import json
+    from ..config import data_dir
+    action = data_dir() / 'actions' / tid / 'latest.json'
+    record = json.loads(action.read_text()) if action.is_file() else {}
+    if record.get('kind') == 'revise':
+        record = _active(tid, session)
     listed = []
     entries = _sections(tid)
+    if record.get('kind') == 'revise':
+        entries = [entry for entry in entries if entry['section'] in record['section_paths']]
     for entry in entries:
         if entry['rows'] is not None:
             listed.append({'section': entry['section'], 'title': entry['title'],
@@ -237,15 +255,19 @@ def candidates(tid):
 
 def return_material(tid, session, path, material, reason):
     from ..work_paths import normalize_work_path
-    from . import build_state, source_evidence
+    from . import build_state
     from .errors import BusinessError
 
     with artifact_store.write_lock():
-        source_evidence.active(tid, session, kinds=('guide', 'body', 'build'))
+        record = _active(tid, session)
         path = normalize_work_path(path).removeprefix('work/')
-        if not reason.strip() or not material.startswith(('kb_', 'blk_')) or not any(
-                row['材料'] == material for row in writing_plan.for_section(tid, path)):
-            raise BusinessError(422, '请指定已选的公司原件或素材 ID，并写明错配原因')
+        if record['kind'] == 'revise' and path not in record['section_paths']:
+            raise BusinessError(409, '只能退回本轮所选章节的材料')
+        rows = writing_plan.for_section(tid, path)
+        selected = any(row['材料'] == material for row in rows) if material.startswith(('kb_', 'blk_')) else (
+            material == '—' and any(row['材料'] == '—' and row['缺口'] != '—' for row in rows))
+        if not reason.strip() or not selected:
+            raise BusinessError(422, '请指定已选的公司原件或素材 ID（缺口填 —），并写明退回原因')
         value = build_state.read(tid)
         value.setdefault('returned_materials', {}).setdefault(path, {})[material] = reason.strip()
         build_state.save(tid, value)
@@ -254,16 +276,22 @@ def return_material(tid, session, path, material, reason):
 
 def plan(tid, session, choices):
     from ..work_paths import normalize_work_path
-    from . import build_state, source_evidence
+    from . import build_state
 
-    record = source_evidence.active(tid, session, kinds=('guide', 'body', 'build'))
+    record = _active(tid, session)
     returned = build_state.read(tid).get('returned_materials', {})
     current = build_state.snapshot(tid)['build_preparation']['guide'] == 'ready'
+    if record['kind'] == 'revise':
+        if not current:
+            return {'saved': False, 'issues': ['修改阶段只能重选现有就绪指引中已退回的本轮章节']}
+        returned = {path: rejected for path, rejected in returned.items() if path in record['section_paths']}
     if current and not returned:
         return {'saved': False, 'message': '写作指引已就绪；确认选错时先调用 return_guide_material 退回具体原件'}
     chosen = {}
     for choice in map(Choice.model_validate, choices):
         chosen.setdefault(normalize_work_path(choice.section).removeprefix('work/'), []).extend(choice.materials)
+    if record['kind'] == 'revise' and chosen.keys() - set(record['section_paths']):
+        return {'saved': False, 'issues': ['只能重选本轮所选章节的材料']}
     rows, problems, blocked = [], [], []
     entries = _sections(tid)
     if current and chosen.keys() - returned.keys():
@@ -280,11 +308,11 @@ def plan(tid, session, choices):
     problems.extend(f'{path}：请仅提交该节候选中的选择' for path in sorted(chosen.keys() - selectable) if chosen[path])
     for entry in entries:
         path = entry['section']
-        if entry['rows'] is not None:
-            rows.extend(entry['rows'])
-            continue
         if current and path not in returned:
             rows.extend(previous[path])
+            continue
+        if entry['rows'] is not None:
+            rows.extend(entry['rows'])
             continue
         try:
             picked = []

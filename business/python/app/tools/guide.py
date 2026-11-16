@@ -8,7 +8,8 @@ from .outline import _items
 
 def guide_candidates() -> dict:
     """列出当前各正文章节的选材情况：程序已按目录确定的章节，以及需要取舍的章节和它们在公司资料库、写作素材库中的候选。"""
-    return guide_plan.candidates(runctx.current_run().task_id)
+    run = runctx.current_run()
+    return guide_plan.candidates(run.task_id, run.conversation_id)
 
 
 def plan_guide(choices: _items(guide_plan.Choice)) -> dict:
@@ -18,6 +19,6 @@ def plan_guide(choices: _items(guide_plan.Choice)) -> dict:
 
 
 def return_guide_material(section: str, material: str, reason: str) -> dict:
-    """发现选材与要求错配时，退回具体章节与已选 kb_/blk_ ID，写明错配原因。Word 预检或原件注入失败应报告错误。"""
+    """退回具体章节的已选 kb_/blk_ ID；缺口章节 material 填 —。reason 必填。修改阶段仅限本轮所选章节，由主线程退回重选。Word 预检或原件注入失败应报告错误。"""
     run = runctx.current_run()
     return guide_plan.return_material(run.task_id, run.conversation_id, section, material, reason)

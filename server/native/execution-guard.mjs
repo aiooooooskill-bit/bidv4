@@ -68,7 +68,7 @@ export function installExecutionGuard(ctx,{structureWritten,analysisWritten,prep
    const result=await next();
    return {...result,additionalContexts:[...(result.additionalContexts??[]),createUserMessage({source:{kind:'ooo-bidpliot-question-wait'},content:[{type:'text',text:'本业务的当前问题已交由页面收集答复。本轮没有可以继续的独立写作工作：请立即结束本轮等待答复，不重复提问、不写入、不派发；页面会在原会话恢复。'}]})]};
   }
-  if(!exec.agent||(!mutations.has(exec.name)&&!lotTools.has(exec.name)&&!['write_analysis','task','skill','read','read_image','glob','grep'].includes(exec.name))||(exec.name==='docx_format_rule'&&(!exec.arguments.target||exec.arguments.target==='read'))||(exec.name==='build_preparation'&&(!exec.arguments.stage||exec.arguments.stage==='read')))return next();
+  if(!exec.agent||(!mutations.has(exec.name)&&!lotTools.has(exec.name)&&!['guide_candidates','write_analysis','task','skill','read','read_image','glob','grep'].includes(exec.name))||(exec.name==='docx_format_rule'&&(!exec.arguments.target||exec.arguments.target==='read'))||(exec.name==='build_preparation'&&(!exec.arguments.stage||exec.arguments.stage==='read')))return next();
   const actualCwd=ctx.workingDirectory.get(exec.agent.session),tid=taskForAgent(exec.agent)??basename(actualCwd),cwd=join(dataRoot,'workspace',tid);
   if(!taskForAgent(exec.agent)&&resolve(actualCwd)!==resolve(cwd))return next();
   let scoped=false;try{await readFile(join(cwd,'_meta/lot.json'));scoped=true}catch(error){if(error.code!=='ENOENT')throw error}
@@ -84,6 +84,7 @@ export function installExecutionGuard(ctx,{structureWritten,analysisWritten,prep
    if(!allowed.some(folder=>within(target.targetKey,folder))||typeof pattern==='string'&&pattern.split(/[\\/]/).includes('..'))throw new BusinessError(409,'当前项目不可读取其他项目文件；请使用本轮上下文提供的路径');
   }
   let record;try{record=JSON.parse(await readFile(join(dataRoot,'actions',tid,'latest.json'),'utf8'))}catch(e){if(e.code==='ENOENT'){if(lotTools.has(exec.name))throw new BusinessError(409,'请先启动本包对应阶段');if(directoryWrite)throw new BusinessError(409,'请先启动目录生成');if(needsWritingStage)throw new BusinessError(409,stageRequired);return next()}throw e}
+  if(exec.name==='guide_candidates'&&record.kind!=='revise')return next();
   if(exec.name==='skill'){
    if(['discover','analyse'].includes(record.kind)&&!['document-parse','tender-analysis'].includes(exec.arguments.name))throw new BusinessError(409,'当前唯一动作是解读，不能因已有成果转入制作或审核；请加载tender-analysis并完成本轮指定解读文件');
    return next();
@@ -297,13 +298,13 @@ export function installExecutionGuard(ctx,{structureWritten,analysisWritten,prep
      content=all?current.split(old).join(replacement):current.replace(old,()=>replacement);
     }
     await business(ctx,'check_preparation_write',{task_id:tid,stage,content},{signal:exec.signal});
-   }else if(exec.name==='return_guide_material'){
-    if(child||!['guide','body','build'].includes(record.kind)||latest.end_seq!=null)throw new BusinessError(409,'选材仅由当前制作主线程退回');
-    if(record.directory_update_version&&!record.section_paths.includes(normalizeWorkPath(exec.arguments.section)))throw new BusinessError(409,'目录增量制作不能退回保留章节的既有选材');
-   }else if(exec.name==='plan_guide'){
-    if(child||!['guide','body','build'].includes(record.kind)||latest.end_seq!=null)throw new BusinessError(409,'写作指引仅由当前制作主线程按候选提交');
+   }else if(['guide_candidates','return_guide_material','plan_guide'].includes(exec.name)){
+    if(child||!['guide','body','build','revise'].includes(record.kind)||latest.end_seq!=null)throw new BusinessError(409,'选材仅由当前制作或修改阶段的主线程操作');
+    const paths=exec.name==='return_guide_material'?[normalizeWorkPath(exec.arguments.section)]:exec.name==='plan_guide'?(exec.arguments.choices??[]).map(choice=>normalizeWorkPath(choice.section)):[];
+    if(record.kind==='revise'&&paths.some(path=>!record.section_paths.includes(path)))throw new BusinessError(409,'修改阶段只能对本轮所选章节重新选材，其他章节只读');
+    if(exec.name==='return_guide_material'&&record.directory_update_version&&!record.section_paths.includes(paths[0]))throw new BusinessError(409,'目录增量制作不能退回保留章节的既有选材');
     const result=await next();
-    if(result?.value?.blocked)await preparationFailed?.(tid,agent.session.id,'写作指引未通过预检：'+result.value.issues.join('；'));
+    if(exec.name==='plan_guide'&&result?.value?.blocked)await preparationFailed?.(tid,agent.session.id,'写作指引未通过预检：'+result.value.issues.join('；'));
     return result;
    }else if(exec.name==='build_preparation'){
     if(exec.agent!==agent||record.kind==='revise'||exec.arguments.stage!=='promises'||record.kind==='guide')throw new BusinessError(409,'当前操作不允许记录其他准备阶段');

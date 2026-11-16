@@ -262,9 +262,19 @@ def save_planned_guide(tid, session, action, content, *, corrected=None):
     from . import source_evidence
 
     with artifact_store.write_lock():
-        record = source_evidence.active(tid, session, kinds=('guide', 'body', 'build'))
+        record = source_evidence.active(tid, session, kinds=('guide', 'body', 'build', 'revise'))
         if record['action_id'] != action:
             return ['制作动作已变化，请重新读取当前目录和候选']
+        if record['kind'] == 'revise':
+            from . import writing_plan
+            if record.get('read_only') or not corrected or set(corrected) - set(record['section_paths']):
+                return ['修改阶段只能重选已退回的本轮章节，且不能为只读核验']
+            previous = writing_plan.read(tid)
+            actual = writing_plan.parse(content)
+            retained = lambda rows: [{c: row[c] for c in writing_plan.COLUMNS} for row in rows
+                                     if row['章节路径'] not in corrected]
+            if retained(actual) != retained(previous):
+                return ['修改阶段不能改动未退回章节的写作安排']
         issues = guide_reference_issues(tid, content)
         if issues:
             return issues
