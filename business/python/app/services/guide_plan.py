@@ -67,6 +67,19 @@ def _candidates(query, catalog, limit=5):
             if described[title][0] & wanted or len(described[title][1] & wanted) >= 2][:limit]
 
 
+def _page_request(tid):
+    """The current revise/body action's selected sections and the user's own page instruction."""
+    import json
+    from ..config import data_dir
+    action = data_dir() / 'actions' / tid / 'latest.json'
+    record = json.loads(action.read_text()) if action.is_file() else {}
+    request = (record.get('instruction') or '').strip()
+    if record.get('kind') not in ('revise', 'body') or record.get('read_only') or not request \
+            or record.get('end_seq') is not None or record.get('stopped_at'):
+        return set(), ''
+    return set(record.get('section_paths') or ()), request
+
+
 def _sections(tid):
     """Resolve directory formats and list actual original or writing-material choices."""
     from collections import Counter
@@ -100,7 +113,12 @@ def _sections(tid):
     sections = build_state.sections(tid)
     ledger = build_state.section_deliverables(tid, sections)
     returned = build_state.read(tid).get('returned_materials', {})
+    page_paths, page_request = _page_request(tid)
     for section in sections:
+        if section['path'] in page_paths:
+            # 修改或重新生成本章时页面原话也是对本章的撰写授权来源；是否采用由模型按原话判断。
+            section = {**section, 'rewrite_request': '；'.join(
+                text for text in (section.get('rewrite_request'), page_request) if text)}
         key = section['requirement_ids'][-1] if section['requirement_ids'] else None
         row = items.get(key, {})
         title, kind = section['display_title'], row.get('类型', '')
@@ -159,7 +177,8 @@ def _sections(tid):
     from .directory_update import preserved_guide_rows
     preserved = preserved_guide_rows(tid)
     for entry in result:
-        if entry['section'] in preserved:
+        # 已退回重选的章节不再沿用目录增量前的旧选材行。
+        if entry['section'] in preserved and entry['section'] not in returned:
             entry['rows'] = preserved[entry['section']]
     return result
 

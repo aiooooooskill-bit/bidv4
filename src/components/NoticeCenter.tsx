@@ -57,6 +57,8 @@ export function syncExecutionNotices(tid:string,flow:Flow){
   const affected=directoryUpdate?[]:flow.body_sections.filter(section=>flow.body_files.includes(section.path)&&['stale','unverified'].includes(section.status));
   const bodyId=tid+':body-stale';
   if(affected.length)putNotice({id:bodyId,scope:tid,kind:'warning',title:'正文依据待核对',message:affected.length+'章现有Word正文的编写依据待核对。请逐章核对后保留，或按需重新生成；已有内容保留。',detail:affected.map(section=>section.display_title??section.title).join('、'),version:flow.input_versions.revise});else clearNotice(bodyId);
+  const gapsId=tid+':volume-gaps',gaps=(flow.volume_states??[]).flatMap(v=>(v.warnings??[]).map(item=>v.name+'：'+item));
+  if(gaps.length)putNotice({id:gapsId,scope:tid,kind:'warning',title:'整册有待处理缺口',message:'缺口不影响合册和正式发布，已在对应章节加批注；建议按需处理。',detail:gaps.join('\n'),version:JSON.stringify(gaps)});else clearNotice(gapsId);
   const preparationId=tid+':preparation-stale',preparation=directoryUpdate?[]:([{key:'guide',label:'写作指引'},{key:'promises',label:'关键事实与承诺'}] as const).filter(stage=>flow.build_preparation[stage.key]==='stale'||flow.body_files.length>0&&flow.build_preparation[stage.key]!=='ready');
   if(preparation.length)putNotice({id:preparationId,scope:tid,kind:'warning',title:'制作准备待核对',message:'请补齐或核对保存'+preparation.map(stage=>stage.label).join('、')+'后，再修改正文。',version:flow.input_versions.revise});else clearNotice(preparationId);
   if(deliveryReady(flow))clearNotice(tid+':export');
