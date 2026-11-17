@@ -27,7 +27,8 @@ export async function runAnalysisLanes(runLane,{signal}={}){
  signal?.throwIfAborted();
  const controller=new AbortController(),abort=()=>controller.abort(signal.reason),queue=analysisQueue();
  signal?.addEventListener('abort',abort,{once:true});let failure;
- const run=async()=>{try{await runLane(queue,controller.signal)}catch(error){if(!failure){failure=error;controller.abort(error)}}};
+ const fail=error=>{if(!failure){failure=error;controller.abort(error)}};
+ const run=async()=>{try{await runLane(queue,controller.signal,fail)}catch(error){fail(error)}};
  try{
   await Promise.all([run(),run()]);
   if(failure)throw failure;signal?.throwIfAborted();

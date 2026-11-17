@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 import re
+import unicodedata
 from typing import Annotated, Literal
 
 from pydantic import Field, StringConstraints
@@ -46,7 +47,18 @@ class FormatCompilation(Strict):
     notes: str = ''
 
 
-def _matches_heading(title, raw):
+_QUOTES = str.maketrans({'“': '"', '”': '"', '‘': "'", '’': "'"})
+_TITLE_END = r'（(《》」】：:；;。'
+
+
+def _fold(text):
+    """Compare source and model text after unifying width and quotes and dropping spaces; the source is never rewritten.
+
+    Spaces are not a title boundary: tender titles such as 「附件十六  无利益冲突……」 contain them."""
+    return re.sub(r'\s+', '', unicodedata.normalize('NFKC', text).translate(_QUOTES))
+
+
+def _heading_texts(raw):
     from markdown_it.rules_block.table import escapedSplit
 
     cells = escapedSplit(raw) if raw.lstrip().startswith('|') else [raw]
@@ -58,11 +70,30 @@ def _matches_heading(title, raw):
         form = re.sub(r'^格式[一二三四五六七八九十百\d]+[、.：:]?\s+', '', unnumbered)
         for text in (literal, unnumbered, form):
             for candidate in (text, text.lstrip('《「【')):
-                if candidate.startswith(title):
-                    tail = candidate[len(title):].lstrip()
-                    if not tail or tail[0] in '（(《》」】：:；;。':
-                        return True
+                yield candidate
+
+
+def _matches_heading(title, raw):
+    title = _fold(title)
+    if not title:
+        return False
+    for candidate in map(_fold, _heading_texts(raw)):
+        if candidate.startswith(title):
+            tail = candidate[len(title):]
+            if not tail or re.match(f'[{_TITLE_END}]', tail):
+                return True
     return False
+
+
+def heading_candidates(raw):
+    """Titles the source line itself offers: each cell cut at its first bracket or colon, for error replies."""
+    found = []
+    for candidate in _heading_texts(raw):
+        title = re.split(f'[{_TITLE_END}]', candidate, maxsplit=1)[0].strip()
+        title = re.sub(r'\s+', ' ', title)
+        if title and not re.fullmatch(r'[\d/\-—.、]+', title) and title not in found:
+            found.append(title)
+    return found
 
 
 def report(tid, submission):

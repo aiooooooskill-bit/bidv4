@@ -127,6 +127,12 @@ export function installExecutionGuard(ctx,{structureWritten,analysisWritten,prep
     const gaps=await sourceReadGaps(tid,readId);
     if(gaps.length)throw new BusinessError(409,'本动作尚未读完当前已选解析全文，不能用局部概况替代完整解读。请按下列实际缺口连续分段read；后续主题复用本轮原文，不重复全文读取：'+JSON.stringify(gaps));
     const result=await next();
+    if(worker&&result?.isError){
+     // Resubmitting content the validator already rejected cannot succeed; stop instead of spending the budget.
+     const error=(result.content??[]).map(part=>part.text??'').join(''),attempt={document:exec.arguments.document,content:exec.arguments.content_md,error};
+     if(JSON.stringify(worker.rejected)===JSON.stringify(attempt))worker.fail(new Error(`解读子任务停止：「${attempt.document}」以相同内容重复提交，校验结果不变，模型未能修正。最后一次校验结果：${error}`));
+     worker.rejected=attempt;
+    }
     if(!result?.isError){const name=exec.arguments.document+'.md',path=join(cwd,'work/analysis',name),after=await evidenceSources(tid);await recordEvidenceVersion(tid,name,JSON.stringify(sources)===JSON.stringify(after)?{analysis_hash:await analysisHash(path),sources}:null);if(worker)worker.queue.saved(worker,exec.arguments.document);else {if(name==='structure.md'&&structureWritten)await structureWritten(exec.agent);if(record.kind==='analyse'&&analysisWritten&&JSON.stringify(sources)===JSON.stringify(after))await analysisWritten(exec.agent);}}
     return result;
    }finally{done.resolve();if(pending.get(tid)===done.promise)pending.delete(tid)}
