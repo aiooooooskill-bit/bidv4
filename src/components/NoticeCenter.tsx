@@ -85,6 +85,7 @@ export function reportExecution(tid:string,execution:Execution){
   reportError(new Error(execution.error??'本轮执行未完成'),{id,scope:tid,title:(actionNames[execution.kind]??'执行')+'未完成',execution});
 }
 export function openNoticeCenter(){drawer=true;toast=null;emit();}
+export function closeNoticeCenter(){if(!drawer)return;drawer=false;emit();}
 export function reportError(value:unknown,options:{id?:string;scope?:string;title?:string;message?:string;version?:string;retry?:()=>void|Promise<void>;retryLabel?:string;execution?:Execution;submission?:Submission}={}){
   const raw=value instanceof Error?value.message:String(value??'');if(!raw)return;
   const stale=/409|已变化|版本|过期/.test(raw);
@@ -101,7 +102,7 @@ export function TaskNoticeHost(){
   const s=useTaskNotices(),[busy,setBusy]=useState<string|null>(null);
   const list=s.items.filter(n=>n.scope===s.activeScope);
   const act=async(n:TaskNotice)=>{if(!n.action||busy)return;setBusy(n.id);try{await n.action.run();}catch(e){reportError(e,{scope:n.scope,id:n.id+':action'});}finally{setBusy(null);}};
-  const close=()=>{drawer=false;emit();};
+  const close=closeNoticeCenter;
   const sections=[['warning','待处理提示'],['error','操作失败']] as const;
   return <>
     {s.toast?.scope===s.activeScope?<aside className="ly-toast" role="alert"><div><strong>{s.toast.title}</strong><p>{s.toast.message}</p></div><button type="button" className="bp-btn" onClick={openNoticeCenter}>查看详情</button><button type="button" className="ly-icon-btn" aria-label="收起操作提示" onClick={()=>{toast=null;emit();}}>×</button></aside>:null}

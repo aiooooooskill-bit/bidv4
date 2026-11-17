@@ -2,18 +2,22 @@ import {createPortal} from 'react-dom';
 import {useWorkbenchVisible} from '../lib/workbenchVisibility';
 import {deliveryReady,actionNames} from '../../shared/delivery-status.js';
 import {useEffect,useRef,useState} from 'react';
-import {BASE,bodyUrl,request,json,type Flow,type Artifact,type WorkFile} from '../api';
+import {BASE,bodyUrl,request,json,type Flow,type Artifact,type WorkFile,type VolumeState} from '../api';
 import {useExecutionControls,type ExecutionInput} from './ExecutionControls';
 import {DirectoryPanel} from './DirectoryPanel';
 import {SourcePreview} from './SourcePreview';
 import {Modal} from './Modal';
 import {OutlineOptionsDialog} from './OutlineOptionsDialog';
 import {useNavigationGuard} from './NavigationGuard';
-import {reportError,clearNotice,putNotice} from './NoticeCenter';
+import {reportError,clearNotice,putNotice,closeNoticeCenter} from './NoticeCenter';
+import {MenuButton} from './MenuButton';
 import type {EditNode} from '../lib/directoryTree';
 
 export type ExecuteAction=(kind:string,sections?:Array<{volume:string;title:string}>,options?:Record<string,unknown>)=>Promise<boolean>;
 type Selection={volume:string;title:string};
+type VolumeEntry={v:VolumeState;a?:Artifact;kind:'ready'|'draft'|'history'|'missing';target:{artifact?:string;draft?:string}|null};
+const volumeStatus=(e:VolumeEntry)=>e.kind==='ready'?'整册已就绪':e.kind==='draft'?(e.v.assembled?'整册草稿'+(e.v.blockers?.length?` · ${e.v.blockers.length} 项待处理`:''):'草稿未按当前内容更新'):e.kind==='history'?'历史版本，待重新合册':'尚未合册';
+const VolumeDot=({kind}:{kind:VolumeEntry['kind']})=><span className="bp-volume-dot" data-state={kind} aria-hidden="true"/>;
 const countDirectoryNodes=(nodes:EditNode[]):number=>nodes.reduce((count,node)=>count+1+countDirectoryNodes(node.children??[]),0);
 export function BuildWorkspace({toolbarTarget,tid,flow,input,artifacts,disabled,busy,syncing,onChanged,execute,exportVolume,renderDocument}:{toolbarTarget?:HTMLElement|null;tid:string;flow:Flow;input:ExecutionInput;artifacts:Artifact[];disabled:boolean;busy:boolean;syncing:boolean;onChanged:()=>Promise<void>;execute:ExecuteAction;exportVolume:()=>Promise<void>;renderDocument:(file:WorkFile)=>React.ReactNode}){
  const {navigate,hasDirty}=useNavigationGuard();
@@ -32,12 +36,28 @@ export function BuildWorkspace({toolbarTarget,tid,flow,input,artifacts,disabled,
  const currentVolumes=flow.volume_states,readyVolumes=currentVolumes.filter(v=>v.status==='ready').length;
  const directoryCount=flow.directory?.content.response_documents?.reduce((count,document)=>count+countDirectoryNodes(document.directory??[]),0)??0;
  const historicalVolumes=volumes.filter(a=>!currentVolumes.some(v=>v.artifact_id===a.artifact_id));
- const selectedVolumeState=currentVolumes.find(v=>v.artifact_id===volumeId);
+ const artifactUrl=(a:Artifact)=>`${BASE}/artifacts/${a.artifact_id}/file?v=${a.content_seq}`;
+ // 每册一个预览入口：已就绪→正式整册；有草稿→草稿；只剩旧整册→历史版本；都没有则不可预览。
+ const volumeEntries:VolumeEntry[]=currentVolumes.map(v=>{const a=volumes.find(a=>a.artifact_id===v.artifact_id);const kind=v.status==='ready'&&a?'ready':v.status==='stale'?'draft':a?'history':'missing';return {v,a,kind,target:kind==='draft'?{draft:v.path}:a?{artifact:a.artifact_id}:null}});
+ const isActive=(e:VolumeEntry)=>!!e.target&&(e.target.artifact?volumeId===e.target.artifact:orphan===e.target.draft);
+ const openVolume=(e:VolumeEntry)=>{if(!e.target)return;setVolumeId(e.target.artifact??null);setOrphan(e.target.draft??null)};
+ const previewEntry=volumeEntries.find(isActive);
+ const previewTitle=previewEntry?previewEntry.v.name+(previewEntry.kind==='draft'?'（草稿）':previewEntry.kind==='history'?'（历史版本）':''):volume?volume.display_name+'（历史版本）':orphan?.split('/').pop();
+ const volumeNoticeIds=useRef<string[]>([]);
+ const volumeNoticeKey=JSON.stringify(volumeEntries.map(e=>[e.v.name,e.kind,e.v.assembled,e.v.artifact_id,e.a?.content_seq,e.v.blockers]));
  useEffect(()=>{
-  const id=tid+':volume-preview';
-  if(volume&&selectedVolumeState?.status!=='ready')putNotice({id,scope:tid,kind:'warning',title:'整册状态提示',message:selectedVolumeState?'此整册尚未按当前目录和正文完成合册发布，请重新合册。':'此整册已不在当前目录中，作为历史文件保留。',version:volume.artifact_id+':'+volume.content_seq+':'+selectedVolumeState?.status});else clearNotice(id);
-  return()=>clearNotice(id);
- },[tid,volume?.artifact_id,volume?.content_seq,selectedVolumeState?.status]);
+  const notices=volumeEntries.filter(e=>e.kind==='draft'||e.kind==='history').map(e=>{
+   const blockers=e.v.blockers??[],draft=e.kind==='draft'&&!!e.v.assembled;
+   return {id:`${tid}:volume:${e.v.name}`,scope:tid,kind:'warning' as const,title:`${e.v.name}：${draft?'整册草稿已生成':'整册未就绪'}`,
+    message:draft?(blockers.length?`草稿可预览，以下 ${blockers.length} 项处理后重新合册即可就绪。`:'草稿可预览，合册导出后即可就绪。'):'当前整册按旧目录或旧正文合成，继续制作标书或合册导出后会重新合册。',
+    detail:blockers.length?blockers.map(item=>'· '+item).join('\n'):undefined,version:volumeNoticeKey,
+    action:{label:'预览整册',run:()=>{openVolume(e);closeNoticeCenter()}}};
+  });
+  for(const id of volumeNoticeIds.current)if(!notices.some(n=>n.id===id))clearNotice(id);
+  notices.forEach(n=>putNotice(n));
+  volumeNoticeIds.current=notices.map(n=>n.id);
+ },[tid,volumeNoticeKey]);
+ useEffect(()=>()=>{volumeNoticeIds.current.forEach(clearNotice);volumeNoticeIds.current=[]},[tid]);
  const locked=disabled||hasDirty,prepared=flow.build_preparation?.guide==='ready'&&flow.build_preparation?.promises==='ready';
  const preparationNeeded=([{key:'guide',label:'写作指引',file:guide},{key:'promises',label:'关键事实与承诺',file:promises}] as const).filter(stage=>flow.build_preparation?.[stage.key]!=='ready');
  const stalePreparation=['guide','promises'].filter(stage=>flow.build_preparation?.[stage as 'guide'|'promises']==='stale');
@@ -89,9 +109,17 @@ export function BuildWorkspace({toolbarTarget,tid,flow,input,artifacts,disabled,
   {unfinished||affected.length||hasDirty||failed?<div className="build-status-notes">{unfinished?<span>{unfinished} 章待完成</span>:null}{affected.length?<span data-tone="warning">{affected.length} 章待核对或更新</span>:null}{hasDirty?<strong data-tone="warning">请先保存当前修改，再发起制作操作。</strong>:null}{failed?<strong data-tone="error">{failedLabel}，请查看错误提示</strong>:null}</div>:null}
  </>});
  const tabs=<div className="bp-tabs">{[['directory','目录与章节'],['guide','写作指引'],['promises','关键事实与承诺']].map(([key,label])=><button className="bp-tab" data-active={tab===key} key={key} onClick={()=>{if(tab!==key)navigate(()=>setTab(key))}}>{label}</button>)}</div>;
+ const allReady=volumeEntries.length>0&&volumeEntries.every(e=>e.kind==='ready');
+ const orphanFiles=flow.orphan_body_files??[];
+ const volumeMenu=volumeEntries.length>3||historicalVolumes.length>0||orphanFiles.length>0;
+ const volumeControl=volumeMenu?<MenuButton label="整册" active={!!(volumeId||orphan)}>
+   {volumeEntries.length?<div className="bp-menu-section" role="group" aria-label="当前整册"><div className="bp-menu-heading" aria-hidden="true">当前整册</div>{volumeEntries.map(e=><button key={e.v.name} role="menuitem" className="bp-menu-item" disabled={!e.target} data-active={isActive(e)} onClick={()=>openVolume(e)}><VolumeDot kind={e.kind}/><span>{e.v.name}</span><small>{volumeStatus(e)}</small></button>)}</div>:null}
+   {historicalVolumes.length?<div className="bp-menu-section" role="group" aria-label="历史整册"><div className="bp-menu-heading" aria-hidden="true">历史整册</div>{historicalVolumes.map(a=><div className="bp-menu-row" key={a.artifact_id}><button role="menuitem" className="bp-menu-item" data-active={volumeId===a.artifact_id} onClick={()=>{setVolumeId(a.artifact_id);setOrphan(null)}}><span>{a.display_name}</span><small>预览</small></button><a role="menuitem" className="bp-menu-item bp-menu-aside" href={artifactUrl(a)} download>下载</a></div>)}</div>:null}
+   {orphanFiles.length?<div className="bp-menu-section" role="group" aria-label="已不在当前目录中的正文"><div className="bp-menu-heading" aria-hidden="true">已不在当前目录中的正文</div>{orphanFiles.map(path=><button key={path} role="menuitem" className="bp-menu-item" data-active={orphan===path} onClick={()=>{setOrphan(path);setVolumeId(null)}}><span>{path.split('/').pop()}</span><small>预览</small></button>)}</div>:null}
+  </MenuButton>:volumeEntries.map(e=><button key={e.v.name} className="bp-btn bp-volume-button" disabled={!e.target} title={volumeStatus(e)} aria-label={`${volumeEntries.length===1?'整册':e.v.name}：${volumeStatus(e)}`} data-active={isActive(e)} onClick={()=>openVolume(e)}><VolumeDot kind={e.kind}/>{volumeEntries.length===1?'整册':e.v.name}</button>);
  const toolbar=<><button className="bp-btn" disabled={locked||!flow.analysis_current} title={!flow.analysis_current?'请先完成招标解读':undefined} onClick={()=>setOutlineOpen(true)}>{flow.directory?'智能调整目录':'智能生成目录'}</button>
    <button className="bp-btn" data-kind="primary" disabled={locked||!flow.bidder?.confirmed||flow.bidder?.stale||!flow.directory||!total||complete||(!!stalePreparation.length&&!update)} onClick={()=>void (update?execute('build',[],{directory_update_version:update.version}):execute('build',[]))}>{update?'按新目录重新制作':complete?'标书已制作':generated?'继续制作标书':'开始制作标书'}</button>
-   <button className="bp-btn" disabled={locked||!generated} onClick={()=>void exportVolume()}>合册导出</button>
+   {allReady?(volumeEntries.length===1?<a className="bp-btn" href={artifactUrl(volumeEntries[0].a!)} download>下载 Word</a>:<MenuButton label="下载 Word"><div className="bp-menu-section" role="group" aria-label="下载整册">{volumeEntries.map(e=><a key={e.v.name} role="menuitem" className="bp-menu-item" href={artifactUrl(e.a!)} download><span>{e.a!.display_name}.docx</span></a>)}</div></MenuButton>):<button className="bp-btn" disabled={locked||!generated} onClick={()=>void exportVolume()}>合册导出</button>}
  </>;
  return <>
   {toolbarTarget?createPortal(toolbar,toolbarTarget):null}
@@ -103,7 +131,8 @@ export function BuildWorkspace({toolbarTarget,tid,flow,input,artifacts,disabled,
    <div className="directory-pane">{tabs}
    {flow.directory?<DirectoryPanel tid={tid} value={flow.directory} onSaved={onChanged} locked={disabled} onSelect={pick} selected={selected} statuses={flow.body_sections}/>:<div className="bp-empty">{flow.analysis_current?'点击“智能生成目录”，选择目标篇幅与编号方式。':'完成招标解读后，可在这里生成投标目录。'}</div>}
    </div>
-   <div className="chapter-pane"><div className="document-toolbar"><strong>{volume?.display_name??orphan?.split('/').pop()??section?.display_title??'Word 文档预览'}</strong><span className="bp-spacer"/>
+   <div className="chapter-pane"><div className="document-toolbar"><strong>{previewTitle??section?.display_title??'Word 文档预览'}</strong><span className="bp-spacer"/>
+    {volumeControl}
     {volumeId||orphan?<button className="bp-btn" onClick={()=>{setVolumeId(null);setOrphan(null)}}>返回章节预览</button>:selected&&!section?.generated_checklist?<>
      <button className="bp-btn" disabled={locked||!section||!!stalePreparation.length} title={hasDirty?'请先保存当前修改':running?'当前操作尚未结束':stalePreparation.length?'请先核对过期的写作准备':!prepared?'自动补齐写作准备后，只生成所选章':undefined} onClick={()=>selectedBody?setRegenerate({...selected}):void execute('body',[selected],{instruction:''})}>{selectedBody?'重新生成当前章':'生成当前章'}</button>
      {prepared&&acceptedSection!==noticeIdentity&&['stale','unverified'].includes(section?.status??'')&&selectedBody?<button className="bp-btn" disabled={locked||accepting} onClick={()=>void accept()}>{accepting?'确认中…':'已核对，保留当前章'}</button>:null}
@@ -116,9 +145,6 @@ export function BuildWorkspace({toolbarTarget,tid,flow,input,artifacts,disabled,
 
 
    {previewUrl&&previewName?<SourcePreview key={previewUrl} name={previewName.endsWith('.docx')?previewName:previewName+'.docx'} url={previewUrl}/>:<div className="bp-empty">{section?.generated_checklist?'资料清单将在合册时按实际并入的内容生成。':selected?'本章节尚无正文。点击“生成当前章”可自动补齐写作准备并生成本章。':'点击左侧章节查看 Word 文档。'}</div>}
-   {currentVolumes.length?<div className="volume-files">{currentVolumes.map(v=>{const a=volumes.find(a=>a.artifact_id===v.artifact_id);return <div key={v.name}><strong>{v.name}</strong><span>{v.status==='ready'?'整册已就绪':v.assembled?'整册草稿已生成':v.status==='missing'?'待合册发布':'整册未就绪'}</span>{v.blockers?.length?<details><summary>查看待处理事项</summary><ul>{v.blockers.map((item,i)=><li key={i}>{item}</li>)}</ul></details>:null}{v.status==='stale'&&flow.body_files.includes(v.path)?<button className="bp-btn" onClick={()=>{setVolumeId(null);setOrphan(v.path)}}>预览整册草稿</button>:null}{a?<><button className="bp-btn" onClick={()=>{setVolumeId(a.artifact_id);setOrphan(null)}}>{v.status==='ready'?'预览整册':'预览历史整册'}</button>{v.status==='ready'?<a className="bp-btn" href={`${BASE}/artifacts/${a.artifact_id}/file?v=${a.content_seq}`}>下载 Word</a>:null}</>:null}</div>})}</div>:null}
-   {historicalVolumes.length?<details className="retained-files"><summary>{historicalVolumes.length} 份历史整册已保留</summary>{historicalVolumes.map(a=><div key={a.artifact_id}><span>{a.display_name}</span><button className="bp-btn" onClick={()=>{setVolumeId(a.artifact_id);setOrphan(null)}}>预览历史整册</button><a className="bp-btn" href={`${BASE}/artifacts/${a.artifact_id}/file?v=${a.content_seq}`}>下载历史整册</a></div>)}</details>:null}
-   {flow.orphan_body_files?.length?<details className="retained-files"><summary>{flow.orphan_body_files.length} 份正文已不在当前目录中，文件已保留</summary>{flow.orphan_body_files.map(path=><button className="bp-btn" key={path} onClick={()=>{setOrphan(path);setVolumeId(null)}}>{path.split('/').pop()}</button>)}</details>:null}
    </div>
   </div>:tab==='guide'||tab==='promises'?<><div className="build-toolbar"><span>{tab==='guide'?'按当前目录规划章节写法与素材。':'统一全文的项目事实与具体承诺值。'}</span><span className="bp-spacer"/><button className="bp-btn" disabled={locked||!flow.directory||(tab==='promises'&&flow.build_preparation?.guide!=='ready')} onClick={()=>openAction(tab)}>{tab==='guide'?'生成写作指引':'生成承诺清单'}</button></div><div className="work-document">{(tab==='guide'?guide:promises)?renderDocument((tab==='guide'?guide:promises)!):<div className="bp-empty">{tab==='guide'?'尚无写作指引，可单独生成或由“开始制作标书”自动准备。':'尚无关键事实与承诺，可单独生成或由“开始制作标书”自动准备。'}</div>}</div></>:null}
   </div>{panelNeeded&&panelOpen?<aside ref={panelRef} className="preparation-panel" id={panelId} aria-label="制作核对面板"><div className="preparation-panel-header"><strong>制作信息核对</strong><button className="bp-btn" aria-label="收起核对面板" onClick={closePanel}>收起</button></div><div className="preparation-panel-content">
