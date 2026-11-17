@@ -3331,7 +3331,7 @@ def docx_assemble_volume() -> str:
             dst.with_suffix('.pagination.json').write_text(json.dumps(pagination,ensure_ascii=False,indent=2))
             reports.append(f'{vol}：已生成标题编号及页脚')
             from ..services import build_state
-            blockers = build_state.volume_blockers(task_id, vol)
+            blockers, warnings = build_state.volume_review(task_id, vol)
             if not (missing or unfilled or self_volumed or dup_content or unassigned):
                 build_state.record_assembly(task_id, doc, dst)
             # 部分或待校验的合册留在工作区，不能覆盖旧发布包及发布印记。
@@ -3343,6 +3343,8 @@ def docx_assemble_volume() -> str:
                     pub_line += '；仍有未归集的既有正文：' + '、'.join(sorted(unassigned))
             else:
                 pub_line = _publish_volume(task_id, dst, vol, merged, n_img, n_comment, pagination)
+            if warnings:
+                pub_line += f'\n{vol}：以下缺口不影响发布，请按需处理：' + '；'.join(warnings)
         bits = f'{vol}：合并 {merged} 节 → work/{rel}'
         if n_img:
             bits += f'（含图片 {n_img} 张）'

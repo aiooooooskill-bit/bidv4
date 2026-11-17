@@ -271,8 +271,13 @@ def save_planned_guide(tid, session, action, content, *, corrected=None):
                 return ['修改阶段只能重选已退回的本轮章节，且不能为只读核验']
             previous = writing_plan.read(tid)
             actual = writing_plan.parse(content)
-            retained = lambda rows: [{c: row[c] for c in writing_plan.COLUMNS} for row in rows
-                                     if row['章节路径'] not in corrected]
+            # 按章节比较：目录调序后整表重排不算改动其他章节。
+            def retained(rows):
+                grouped = {}
+                for row in rows:
+                    if row['章节路径'] not in corrected:
+                        grouped.setdefault(row['章节路径'], []).append({c: row[c] for c in writing_plan.COLUMNS})
+                return grouped
             if retained(actual) != retained(previous):
                 return ['修改阶段不能改动未退回章节的写作安排']
         issues = guide_reference_issues(tid, content)
@@ -444,18 +449,22 @@ def volume_basis(tid, doc):
                              'files': {p: page_flow.file_hash(root / p) if (root / p).is_file() else None for p in paths}})
 
 
-def volume_blockers(tid, volume, stored=None):
+GAP_GUIDANCE = '（可在“修改当前章”中明确要求按招标要求撰写本章，或补充素材后重新选材）'
+
+
+def volume_review(tid, volume, stored=None):
+    """阻断正式发布的问题，以及只需提示、不阻断发布的指引缺口。"""
     from . import writing_plan
     root = artifact_store.work_dir(tid)
     if not (root / 'body/写作指引.md').is_file():
-        return ['写作指引尚未保存']
+        return ['写作指引尚未保存'], []
     if stored is None:
         stored = read(tid)
     pending = stored.get('pending_sections', {})
     try:
         rows = writing_plan.read(tid)
         requirements = writing_plan.publication_requirements(tid)
-        result = []
+        result, warnings = [], []
         for section in sections(tid):
             if section['volume'] != volume:
                 continue
@@ -473,10 +482,10 @@ def volume_blockers(tid, volume, stored=None):
             elif (not _section_proof_current(root, path, stored.get('sections', {}).get(path), stored.get('section_validations', {}).get(path))
                   or stored['sections'][path] != section_basis(tid, section)):
                 result.append(f'{title}：正文未按当前依据通过校验')
-            result.extend(f'{title}：{gap}' for gap in writing_plan.publication_gaps(requirements, current, section))
-        return result
+            warnings.extend(f'{title}：{gap}{GAP_GUIDANCE}' for gap in writing_plan.publication_gaps(requirements, current, section))
+        return result, warnings
     except (ValueError, OSError) as error:
-        return [f'制作依据无法核对：{error}']
+        return [f'制作依据无法核对：{error}'], []
 
 
 def volume_states(tid, stored):
@@ -498,7 +507,7 @@ def volume_states(tid, stored):
         packaged_word = next((p for p in artifact_store.package_files(row['artifact_id'],row) if p.name==metadata.get('filename')),None) if row else None
         exists = file.is_file()
         intact = exists and packaged_word is not None and page_flow.file_hash(packaged_word)==metadata.get('sha256')
-        blockers = volume_blockers(tid, name, stored)
+        blockers, warnings = volume_review(tid, name, stored)
         current = {'basis': volume_basis(tid, doc), 'hash': page_flow.file_hash(file)} if exists else None
         ready = intact and not blockers and stamp == {**current, 'content_seq': row['content_seq']}
         assembled = bool(ready or (current and not stored.get('returned_materials')
@@ -506,7 +515,7 @@ def volume_states(tid, stored):
         result.append({'name': name, 'path': path, 'artifact_id': row['artifact_id'] if row else None,
                        'status': 'missing' if not exists else 'ready' if ready else 'stale',
                        'assembled': assembled,
-                       'blockers': blockers})
+                       'blockers': blockers, 'warnings': warnings})
     return result
 
 

@@ -13,6 +13,7 @@ export const inject=['agents','tools','subprocess','subagents','llm','systemProm
 import {taskForAgent} from './conversations.mjs';
 import {chapterTools} from './execution-guard.mjs';
 import {analysisAssignment,assignAnalysisWorker,runAnalysisLanes} from './analysis-scheduler.mjs';
+import {assignPreparationWorker,parentSessionOf} from './preparation-workers.mjs';
 import {analysisNotes,notePage,reviewNotes,reconcileNotes} from './analysis-notes.mjs';
 import {analysisDocuments,analysisWorkerCommon,analysisWorkerTopic} from './analysis-topics.mjs';
 import {recordEvidenceReads,analysisHash,evidenceVersion,evidenceSources} from './analysis-evidence.mjs';
@@ -66,13 +67,13 @@ export async function apply(ctx){
    if(typeof parameters.content_md!=='string'||!parameters.content_md.trim())throw new BusinessError(422,'待澄清清单须传完整的 content_md');
    parameters={...parameters,content_md:reconcileNotes(parameters.content_md,assignment.noteReviews)};
   }
-  let active;try{active=JSON.parse(await readFile(resolve(dataRoot,'actions',taskId,'latest.json'),'utf8'))}catch(e){if(e.code!=='ENOENT')throw e}if(active?.kind==='review'&&active.end_seq==null&&!active.stopped_at&&definition.name!=='read_artifact')throw new Error('审查阶段不允许调用此业务写入工具');if(!['publish_artifact','assemble_tender','update_task_progress','docx_section_create','docx_material_inject','docx_source_inject','docx_image_insert','docx_comment_add','docx_diagram_insert','docx_html_figure','edit_docx','docx_section_repartition','docx_assemble_volume'].includes(definition.name))return toolResult(definition.name,await business(ctx,'tool',{name:definition.name,parameters},{signal:exec.signal,taskId,sessionId:analysisAssignment(exec.agent)?.parentId??exec.agent.session.id,callId:exec.callId,readId:analysisAssignment(exec.agent)?.readId}));const key=createHash('sha256').update(exec.agent.session.id+':'+exec.callId).digest('hex');const dir=resolve(dataRoot,'tool-receipts',taskId);await mkdir(dir,{recursive:true});const path=resolve(dir,key+'.json');
+  let active;try{active=JSON.parse(await readFile(resolve(dataRoot,'actions',taskId,'latest.json'),'utf8'))}catch(e){if(e.code!=='ENOENT')throw e}if(active?.kind==='review'&&active.end_seq==null&&!active.stopped_at&&definition.name!=='read_artifact')throw new Error('审查阶段不允许调用此业务写入工具');if(!['publish_artifact','assemble_tender','update_task_progress','docx_section_create','docx_material_inject','docx_source_inject','docx_image_insert','docx_comment_add','docx_diagram_insert','docx_html_figure','edit_docx','docx_section_repartition','docx_assemble_volume'].includes(definition.name))return toolResult(definition.name,await business(ctx,'tool',{name:definition.name,parameters},{signal:exec.signal,taskId,sessionId:parentSessionOf(exec.agent),callId:exec.callId,readId:analysisAssignment(exec.agent)?.readId}));const key=createHash('sha256').update(exec.agent.session.id+':'+exec.callId).digest('hex');const dir=resolve(dataRoot,'tool-receipts',taskId);await mkdir(dir,{recursive:true});const path=resolve(dir,key+'.json');
   let receipt;try{receipt=JSON.parse(await readFile(path,'utf8'))}catch(e){if(e.code!=='ENOENT')throw e}
   if(receipt?.result!==undefined)return toolResult(definition.name,receipt.result);
   if(receipt)throw new Error('该工具的上次结果不确定，请先读取实际成果再决定下一步，不能直接重复写入');
   await writeFile(path,JSON.stringify({name:definition.name,parameters}),{flag:'wx'});
   let result;
-  try{result=await business(ctx,'tool',{name:definition.name,parameters},{signal:exec.signal,taskId,sessionId:exec.agent.session.id,callId:exec.callId})}
+  try{result=await business(ctx,'tool',{name:definition.name,parameters},{signal:exec.signal,taskId,sessionId:parentSessionOf(exec.agent),callId:exec.callId})}
   catch(error){
    // Transactional section writes reject without publication; other failures stay uncertain.
    if(!chapterTools.has(definition.name)||error.status!==422)throw error;
@@ -80,7 +81,7 @@ export async function apply(ctx){
   }
   await writeFile(path+'.tmp',JSON.stringify({name:definition.name,parameters,result}));await rename(path+'.tmp',path);return toolResult(definition.name,result);
  }})}
- const sourceDocuments=exec=>business(ctx,'source_documents',{task_id:taskOf(exec.agent),session_id:analysisAssignment(exec.agent)?.parentId??exec.agent.session.id},{signal:exec.signal});
+ const sourceDocuments=exec=>business(ctx,'source_documents',{task_id:taskOf(exec.agent),session_id:parentSessionOf(exec.agent)},{signal:exec.signal});
  const sourceIndex=docs=>docs.map(({source,name,kind,lines})=>({source,name,kind,lines}));
  ctx.tools.register({name:'read_source',description:'按本轮来源编号读取真实解析原文，复用原生read及其截断、行号和权限。source为阶段清单或prepare_review_documents返回的正整数；不抄写长文件名和路径。offset从1开始，limit为行数，按实际返回的下一行续读。返回真实文件名及来源清单，编号只用于本轮工具调用。',parameters:{type:'object',properties:{source:{type:'integer',minimum:1},offset:{type:'integer',minimum:1},limit:{type:'integer',minimum:1}},required:['source','offset','limit'],additionalProperties:false},output:{schema:{type:'object'},render:(_args,value)=>[{type:'text',text:JSON.stringify({source:value.source,name:value.name,sources:value.sources})},...value.content],presentationMeta:(_args,value)=>value.meta},async execute({source,offset,limit},exec){
   const docs=await sourceDocuments(exec),doc=docs.find(d=>d.source===source);
@@ -170,6 +171,30 @@ export async function apply(ctx){
   },{signal:exec.signal});
   return {completed:analysisDocuments,instruction:'本轮并行解读已完成，主线程立即结束本轮，由程序推进下一阶段；不再识别标项、读取或重写解读文件。'};
  }});
+ registerNative({name:'run_preparation_writer',description:'由程序派发专用写手完成写作指引或单包关键事实与承诺。user_facts仅逐字转交本会话用户已给的相关事实或要求，不得概括改写。承诺写手返回待用户确认事项时主线程原样一次提问并停轮。',
+  parameters:{stage:{type:'string',required:true,enum:['guide','promises']},user_facts:{type:'string'}},output:{schema:{type:'string'},render:(_args,value)=>[{type:'text',text:value}]},async execute({stage,user_facts},exec){
+   // 派发条件由执行守卫统一检查；这里只派发并核验实际结果。
+   const taskId=taskOf(exec.agent),path=resolve(dataRoot,'actions',taskId,'latest.json');
+   const current=()=>readFile(path,'utf8').then(JSON.parse);
+   const record=await current();
+   if((await business(ctx,'state',{task_id:taskId},{signal:exec.signal})).build_preparation[stage]==='ready')return '该准备已就绪，直接复用，不需要再次派发';
+   const childId=randomUUID(),label=stage==='guide'?'写作指引':'关键事实与承诺';
+   const release=assignPreparationWorker(childId,{taskId,actionId:record.action_id,parentId:record.session_id,stage});let run;
+   try{
+    const scope=stage==='guide'?'只执行写作指引的候选读取、检索取舍、plan_guide保存与校验。缺口按原技能由plan_guide程序登记，最终回复只报告完成情况与阻断。不要生成承诺清单。':'只生成或复用关键事实与承诺清单，并调用build_preparation(stage="promises")记录；已有人工内容和已确认值保留。需要用户决定的事项仅在最终回复的“待用户确认事项”中，按原来主线程会一次用 ask_user_question 提出的方式列出，保持相同的合并粒度、措辞和 id，不要为了交接而逐条拆分或新增问题；没有则说明无需提问。主线程按交回的问题原样一次提问。不得把交接格式、子任务身份、流程或交接说明写进关键事实与承诺.md，清单文件的内容和组织沿用原技能规则。';
+    const prompt=record.prompt+'\n本阶段子任务范围：按 tender-body 技能第 1 步中属于本阶段的部分执行。'+scope+'忽略原阶段指令中属于主线程或其他阶段的派发、提问及正文工作；不提问、不派发、不写正文。'+(stage==='guide'?'最终回复只报告完成情况与阻断。':'需要用户决定的事项仅在最终回复中按原提问方式交回主线程，保持合并粒度、措辞和 id。最终只报告完成情况、阻断和待用户确认事项。')+'不回传候选清单、素材检索或承诺整理过程。'+(user_facts===undefined?'':'\n本会话用户已提供的相关事实或要求（逐字转交）：\n'+user_facts)+'\n'+taskPathContext(taskId);
+    run=await startSubtask(ctx,{parent:exec.agent,signal:exec.signal,childId,role:'tender-'+stage+'-writer',label,prompt:[{type:'text',text:prompt}]});
+    const result=await run.result;exec.signal.throwIfAborted();
+    if(result.stopReason!=='completed')throw await subagentFailure(ctx,run,result,label+'子任务未完成');
+    const summary=result.output.filter(block=>block.type==='text').map(block=>block.text).join('\n');
+    const latest=await current();
+    if(latest.action_id!==record.action_id||latest.stopped_at||latest.end_seq!=null)throw new BusinessError(409,'准备动作已变化或停止');
+    await business(ctx,'inherit_asset_reads',{task_id:taskId,session_id:record.session_id,from_session_id:run.childId,section_paths:[]},{signal:exec.signal});
+    const state=await business(ctx,'state',{task_id:taskId},{signal:exec.signal});
+    if(latest.preparation_error||state.build_preparation[stage]!=='ready')throw new Error((latest.preparation_error??label+'子任务尚未完成准备')+(summary.trim()?'\n写手说明：'+summary.slice(0,1400):''));
+    return summary;
+   }finally{try{await run?.dispose()}finally{release()}}
+  }});
  async function runRole({subagent_type,description,section_path},exec){
   const role=roles.find(r=>r.name===subagent_type);const taskId=taskOf(exec.agent);
   let body;
