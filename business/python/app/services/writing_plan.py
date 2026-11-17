@@ -110,7 +110,10 @@ def template_range(tid, name, scope, basis):
             heading_above = node
         pending.extend(node.get('children') or [])
     if heading_above:
-        raise ValueError(f'格式区段漏掉了上一行的实际标题，须从 L{lo - 1} 开始引用完整区段 L{lo - 1}-L{heading_above["end_line"]}')
+        # Starting right below the form heading leaves the heading to the directory title, as submitted bids do.
+        if hi != heading_above['end_line']:
+            raise ValueError(f'格式区段须包含完整尾部至 L{heading_above["end_line"]}，不能截掉正文、注释或签章栏')
+        return lo, hi
     if not cited:
         raise ValueError('格式没有独立标题且缺少本文件的直接出处，请先明确完整原件区段，不猜父章节边界')
     from ..tools.docx_ops import _source_element_lines

@@ -85,14 +85,54 @@ def _matches_heading(title, raw):
     return False
 
 
+def _letters(text):
+    return re.sub(r'[^\w㐀-鿿]', '', text)
+
+
+def _unnumbered_texts(raw):
+    """Outline titles drop the list's own numbering, so only number-free readings of the cell count."""
+    return [text for text in _heading_texts(raw) if strip_title_number(text) == text]
+
+
+def _name_end(candidate, title):
+    """Where the source text ends once it has spelled out the title, skipping the spaces the title may omit."""
+    count = 0
+    for index, char in enumerate(candidate):
+        if count == len(title):
+            return index
+        if char.isspace():
+            continue
+        if char != title[count]:
+            return None
+        count += 1
+    return len(candidate) if count == len(title) else None
+
+
+def title_covered(title, requirement, raw):
+    """The title is the whole source name, ending where the source itself breaks off (a space, bracket or colon);
+    whatever the source cell says after it must appear in the requirement."""
+    title, rest = _fold(title), _letters(_fold(requirement))
+    if not title:
+        return False
+    for text in _unnumbered_texts(raw):
+        candidate = re.sub(r'\s+', ' ', unicodedata.normalize('NFKC', text).translate(_QUOTES)).strip()
+        end = _name_end(candidate, title)
+        if end is None:
+            continue
+        tail = candidate[end:]
+        if (not tail or tail[0].isspace() or tail[0] in _TITLE_END) and _letters(_fold(tail)) in rest:
+            return True
+    return False
+
+
 def heading_candidates(raw):
-    """Titles the source line itself offers: each cell cut at its first bracket or colon, for error replies."""
+    """Names the source line itself offers, cut at its first space or at its first bracket or colon, for error replies."""
     found = []
-    for candidate in _heading_texts(raw):
-        title = re.split(f'[{_TITLE_END}]', candidate, maxsplit=1)[0].strip()
-        title = re.sub(r'\s+', ' ', title)
-        if title and not re.fullmatch(r'[\d/\-—.、]+', title) and title not in found:
-            found.append(title)
+    for candidate in _unnumbered_texts(raw):
+        head = re.split(f'[{_TITLE_END}]', candidate, maxsplit=1)[0].strip()
+        for title in (head.split()[0] if head.split() else '', re.sub(r'\s+', ' ', head)):
+            if title and not re.fullmatch(r'[\d/\-—.、]+', title) and title not in found:
+                found.append(title)
     return found
 
 
