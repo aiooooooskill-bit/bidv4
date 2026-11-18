@@ -198,7 +198,7 @@ def render(report, *, task_id, action_id, mode):
                                         if _matches_heading(label, lines[i]) and f'd{m[1]}L{i+1}' not in volume_candidates]
                                     if near:
                                         detail += '；所引位置附近的同名标题（核对表样用）：' + '、'.join(near)
-                            detail += '。此格填写所属分册目录中列出该标题的单行；后附表样行段填交付项。'
+                            detail += '。此格填写所属分册目录中列出该标题的单行；后附表样在交付项填写表样标题。'
                         line_errors.append(f'{table["heading"]}第{row_number}行「{label}」：{detail}')
                 row[field]=bound
     def bind_note(match):

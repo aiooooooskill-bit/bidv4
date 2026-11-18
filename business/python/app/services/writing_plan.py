@@ -99,14 +99,21 @@ def template_range(tid, name, scope, basis):
         raise ValueError('格式采用范围遗漏了目录依据中的开头，请回读完整条款及表格')
     if cited and hi < max(end for _, end in cited):
         raise ValueError('格式采用范围遗漏了目录依据中的尾部，请回读注释及签章栏')
-    pending = list(outline_with_lines(parsed.read_text(encoding='utf-8')))
+    pending, heading_above = list(outline_with_lines(parsed.read_text(encoding='utf-8'))), None
     while pending:
         node = pending.pop()
         if node['start_line'] == lo:
             if hi != node['end_line']:
                 raise ValueError(f'格式区段须包含完整首尾 L{lo}-L{node["end_line"]}，不能截掉正文、注释或签章栏')
             return lo, hi
+        if node['start_line'] == lo - 1 and node['end_line'] >= hi:
+            heading_above = node
         pending.extend(node.get('children') or [])
+    if heading_above:
+        # Starting right below the form heading leaves the heading to the directory title, as submitted bids do.
+        if hi != heading_above['end_line']:
+            raise ValueError(f'格式区段须包含完整尾部至 L{heading_above["end_line"]}，不能截掉正文、注释或签章栏')
+        return lo, hi
     if not cited:
         raise ValueError('格式没有独立标题且缺少本文件的直接出处，请先明确完整原件区段，不猜父章节边界')
     from ..tools.docx_ops import _source_element_lines

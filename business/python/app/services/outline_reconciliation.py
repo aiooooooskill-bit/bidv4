@@ -18,8 +18,9 @@ SourceRange = Annotated[str, StringConstraints(pattern='^' + RANGE + '$')]
 REQUIRED = {'必交', '已触发'}
 COLUMN = '原文交付项'
 ANCHOR_COLUMN = '原文标题坐标'
-DELIVERY_COLUMNS = ('交付项', '交付形态', '适用', '依据')
-OUTLINE_COLUMNS = ('层级', '标题', '原文要求', '依据')
+DELIVERY_COLUMNS = ('交付项', '交付形态', '适用', '表样标题', '依据')
+OUTLINE_COLUMNS = ('层级', '标题', '条目类型', '原文要求', '依据')
+OUTLINE_TYPES = ('普通', '合并', '二选一', '有条件', '不适用', '证明', '实物另交', '兜底', '开放', '括注子项')
 
 
 class Deliverable(Strict):
@@ -32,6 +33,7 @@ class Deliverable(Strict):
     within: SourceLine | None = Field(
         default=None, description='原文明示归属时，填写上级响应文件或部分的原文标题所在行。无指定归属填空。')
     template: list[SourceRange] = Field(default_factory=list, max_length=1, description='一个独立原表样的完整行段；多个表样分别登记。')
+    template_title: str = Field(default='', description='有表样时，照抄表样的附件标题行原文，如「附件一、投标函」；区段可从该标题行或其下一行开始；无表样填空。')
 
 
 def register(tid, items, previous, format_rows, structure):
@@ -99,6 +101,7 @@ def register(tid, items, previous, format_rows, structure):
                 raise ValueError(f'「{item.title}」与已核验的原表样区段不一致')
             item = item.model_copy(update={
                 'title': seed['title'], 'kind': item.kind or seed['kind'], 'template': seed['template'],
+                'template_title': seed.get('template_title', ''),
                 'evidence': list(dict.fromkeys(item.evidence + seed['evidence'])),
             })
         prepared.append(item)
@@ -120,8 +123,9 @@ def register(tid, items, previous, format_rows, structure):
         row['template'] = [resolve(ref) for ref in item.template]
         row['within'] = resolve(item.within) if item.within else None
         for name, start, end in row['template']:
-            if not template_begins(source_data, name, start, end, item.title):
-                raise ValueError(f'「{item.title}」的表样须从对应的实际原文标题开始')
+            if not template_begins(source_data, name, start, end, item.template_title):
+                raise ValueError(f'「{item.title}」的表样标题「{item.template_title}」须照抄表样的附件标题行原文（区段首行，或区段上一行）：'
+                                 + template_head(source_data, source_names, name, start, end))
             if name.lower().endswith('.docx'):
                 template_range(tid, name, f'L{start}-L{end}', citation({'name': name, 'start': start, 'end': end}))
         signature = identity(row)
@@ -185,13 +189,15 @@ def analysis_deliverables(content):
     tables = [(headers, rows) for _, headers, rows in iter_tables(content)
               if set(DELIVERY_COLUMNS) <= set(headers or ())]
     if len(tables) != 1:
-        raise ValueError('格式解读须有一张「交付项｜交付形态｜适用｜依据」原文交付清单')
+        raise ValueError('格式解读须有一张「交付项｜交付形态｜适用｜表样标题｜依据」原文交付清单')
     headers, rows = tables[0]
     entries = [dict(zip(headers, cells)) for _, cells in rows]
-    for row in entries:
-        if (not row['交付项'] or row['交付形态'] not in ('格式件', '证明', '正文', '递交')
-                or row['适用'] not in ('必交', '有条件', '可选')):
-            raise ValueError('原文交付清单每项须有名称、交付形态及适用性；交付形态填格式件、证明、正文或递交')
+    invalid = [f'「{row["交付项"] or "（空名称）"}」交付形态「{row["交付形态"]}」适用「{row["适用"]}」' for row in entries
+               if (not row['交付项'] or row['交付形态'] not in ('格式件', '证明', '正文', '递交')
+                   or row['适用'] not in ('必交', '有条件', '可选'))]
+    if invalid:
+        raise ValueError('原文交付清单每项须有名称、交付形态及适用性；交付形态填格式件、证明、正文或递交，适用填必交、有条件或可选。'
+                         '需修正：' + '；'.join(invalid))
     return entries
 
 
@@ -200,7 +206,7 @@ def analysis_outline(content):
     tables = [(headers, rows) for _, headers, rows in iter_tables(content)
               if set(OUTLINE_COLUMNS) <= set(headers or ())]
     if len(tables) != 1:
-        raise ValueError('格式解读须有一张「层级｜标题｜原文要求｜依据」结构大纲')
+        raise ValueError('格式解读须有一张「层级｜标题｜条目类型｜原文要求｜依据」结构大纲')
     headers, rows = tables[0]
     entries = [dict(zip(headers, cells)) for _, cells in rows]
     if not entries:
@@ -209,6 +215,9 @@ def analysis_outline(content):
     for row in entries:
         if not row['标题'] or not row['依据'] or not re.fullmatch('文件|[1-9]', row['层级']):
             raise ValueError('结构大纲每行须有标题和依据；层级填「文件」或数字 1、2、3')
+        allowed = ('/',) if row['层级'] == '文件' else OUTLINE_TYPES
+        if row['条目类型'] not in allowed:
+            raise ValueError(f'结构大纲「{row["标题"]}」的条目类型须填' + '、'.join(allowed) + f'之一，当前为「{row["条目类型"]}」')
         level = 0 if row['层级'] == '文件' else int(row['层级'])
         if level > depth + 1:
             raise ValueError(f'结构大纲「{row["标题"]}」缺少上级：从实际成文的文件开始，子项紧跟其上级逐级登记')
@@ -285,7 +294,7 @@ def volume_directory(lines, references, file_title):
 
 def format_outline(tid, content, data=None):
     from . import lots
-    from .format_compilation import _matches_heading
+    from .format_compilation import _fold, _letters, heading_candidates, title_covered
 
     data = lot_analysis.sources(tid) if data is None else data
     names = list(data)
@@ -299,6 +308,7 @@ def format_outline(tid, content, data=None):
     volume_items = {}
     missing_volume = {}
     siblings = []
+    cited_lines = []
     for row in analysis_outline(content):
         refs = list(citation_ranges(row['依据'], names, {'file': None}))
         title = row['标题']
@@ -318,33 +328,50 @@ def format_outline(tid, content, data=None):
                 volume_items.update({(name, line): label for line, label in items.items()})
             missing_volume.update(volume_items)
             siblings = [({}, set())]
+            cited_lines = [None]
         else:
-            matches = [(name, lo) for name, lo, hi in refs
-                       if lo == hi and _matches_heading(title, data[name]['lines'][lo - 1])]
-            candidates = [(name, line) for (name, line), label in volume_items.items()
-                          if _matches_heading(title, label)]
-            if len(matches) != 1 or candidates and matches[0] not in candidates:
-                hints = '、'.join(f'{reference_ids(names, [(name, line, line)])[0]} {data[name]["lines"][line-1][:90]}'
-                                 for name, line in candidates)
-                raise ValueError(f'结构大纲「{title}」须引用实际清单标题所在单行，并使用原文标题。'
-                                 f'当前依据：{row["依据"]}。本册目录候选：{hints or "未唯一定位，请回读所属分册的目录"}。表样范围填入交付项。')
-            name, line = matches[0]
-            if (name, line) in anchors:
-                raise ValueError(f'结构大纲重复引用同一清单条目：{title}')
-            if (name, line) in volume_items and level == "1":
-                missing_volume.pop((name, line), None)
             depth = int(level)
             siblings = siblings[:depth]
+            cited_lines = cited_lines[:depth]
             source_order, titles = siblings[-1]
+            if row['条目类型'] == '括注子项':
+                # Items a parenthesis lists share their parent's line; their order is their place in it.
+                parent = cited_lines[-1]
+                text = _letters(_fold(data[parent[0]]['lines'][parent[1] - 1])) if parent else ''
+                position = text.find(_letters(_fold(title))) if text and _letters(_fold(title)) else -1
+                if not parent or refs != [(parent[0], parent[1], parent[1])] or position < 0:
+                    raise ValueError(f'结构大纲「{title}」是括注子项：依据须与上级条目为同一行，标题须照抄上级条目括注中列举的名称')
+                name, line, order = parent[0], parent[1], (parent[1], position)
+            else:
+                matches = [(name, lo) for name, lo, hi in refs
+                           if lo == hi and title_covered(title, row['原文要求'], data[name]['lines'][lo - 1])]
+                candidates = [(name, line) for (name, line), label in volume_items.items()
+                              if title_covered(title, row['原文要求'], label)]
+                if len(matches) != 1 or candidates and matches[0] not in candidates:
+                    cited = '；'.join(f'{reference_ids(names, [(name, lo, lo)])[0]} 可用原文名称'
+                                     + '、'.join(f'「{text}」' for text in heading_candidates(data[name]['lines'][lo - 1]))
+                                     for name, lo, hi in refs if lo == hi)
+                    hints = '、'.join(f'{reference_ids(names, [(name, line, line)])[0]} {data[name]["lines"][line - 1][:90]}'
+                                      for name, line in candidates)
+                    raise ValueError(f'结构大纲「{title}」须引用实际清单条目所在单行：标题照抄原文名称，名称之后的说明、括注和附件号写入原文要求'
+                                     + (f'；{cited}' if cited else '；依据须为单行')
+                                     + (f'。本册目录候选：{hints}。表样在交付项填写表样标题' if hints else ''))
+                name, line = matches[0]
+                if (name, line) in anchors:
+                    raise ValueError(f'结构大纲重复引用同一清单条目：{title}')
+                if (name, line) in volume_items and level == '1':
+                    missing_volume.pop((name, line), None)
+                order = (line, 0)
+                anchors[(name, line)] = (depth, len(rows))
             if title_key(title) in titles:
                 raise ValueError(f'结构大纲同级标题重复：{title}')
-            if line <= source_order.get(name, 0):
+            if order <= source_order.get(name, (0, 0)):
                 raise ValueError(f'结构大纲「{title}」须按原文同级顺序登记')
-            source_order[name] = line
+            source_order[name] = order
             titles.add(title_key(title))
             siblings.append(({}, set()))
-            anchors[(name, line)] = (depth, len(rows))
-        rows.append({'level': level, 'title': title, 'requirement': row['原文要求'],
+            cited_lines.append((name, line))
+        rows.append({'level': level, 'title': title, 'type': row['条目类型'], 'requirement': row['原文要求'],
                      'evidence': reference_ids(names, refs),
                      **({'anchor': reference_ids(names, [(name, line, line)])[0]} if level != '文件' else {})})
     files = [row for row in rows if row['level'] == '文件']
@@ -389,10 +416,26 @@ def title_key(title):
     return re.sub(r'[^\w\u3400-\u9fff]', '', text)
 
 
-def template_begins(sources, name, lo, hi, title):
-    key = title_key(title)
-    return lo < hi and any(title_key(markdown_text(raw.lstrip('#- ').strip())) == key
-                           for raw in sources[name]['lines'][lo - 1:min(lo + 1, hi)])
+def heading_text(raw):
+    text = markdown_text(unicodedata.normalize('NFKC', raw).strip().lstrip('#- ').strip())
+    return re.sub(r'\s+', '', text)
+
+
+def _head_lines(lo, hi):
+    """The form heading is the range's first line, or the line just above when the range leaves it out."""
+    return range(max(lo - 1, 1), min(lo + 1, hi) + 1)
+
+
+def template_begins(sources, name, lo, hi, heading):
+    """The model copies the form heading verbatim; the program only checks it is really there."""
+    key, lines = heading_text(heading), sources[name]['lines']
+    return bool(key) and lo < hi and any(heading_text(lines[line - 1]) == key for line in _head_lines(lo, hi))
+
+
+def template_head(sources, names, name, lo, hi):
+    lines = sources[name]['lines']
+    return '、'.join(f'{reference_ids(names, [(name, line, line)])[0]}「{lines[line - 1].strip()}」'
+                    for line in _head_lines(lo, hi) if line <= len(lines))
 
 
 def coverage(content, ledger, sources):
@@ -461,14 +504,68 @@ def check_source_qualification(tid, ledger, *, analysis=False, sources=None):
         raise ValueError(label + '的资格证明清单未完整登记，普通证件复印件或截图归证明：' + '；'.join(issues))
 
 
+def _form_starts(data, title, skip):
+    """Lines whose own text is the quoted form title, outside the cited list lines (contents pages fail the match)."""
+    from .format_compilation import title_covered
+
+    key = heading_text(title)
+    return [(name, line) for name, source in data.items() for line, raw in enumerate(source['lines'], 1)
+            if (name, line) not in skip and key and (heading_text(raw) == key or title_covered(title, '', raw))]
+
+
+def derive_form_range(data, title, other_titles, skip):
+    """The program, not the model, decides where a form runs: from below its title to the end of its heading's
+    section, or, for a plain-paragraph title, up to the next form title or heading."""
+    from ..parse import outline_with_lines
+
+    starts = _form_starts(data, title, skip)
+    if not starts:
+        return None
+    name, line = starts[-1]
+    lines = data[name]['lines']
+    nodes, pending = {}, list(outline_with_lines('\n'.join(lines)))
+    while pending:
+        node = pending.pop()
+        nodes[node['start_line']] = node['end_line']
+        pending.extend(node.get('children') or [])
+    if line in nodes:
+        return name, line + 1, nodes[line]
+    if line - 1 in nodes and nodes[line - 1] > line:
+        return name, line, nodes[line - 1]
+    others = {at for other in other_titles for at_name, at in _form_starts(data, other, skip) if at_name == name}
+    end = min([at for at in others | set(nodes) if at > line] + [len(lines) + 1]) - 1
+    while end > line and (not lines[end - 1].strip() or lines[end - 1].strip().startswith('<!--')):
+        end -= 1
+    return (name, line + 1, end) if end > line else None
+
+
+def whole_word_end(tid, name, lo, hi):
+    """A derived DOCX range must not end inside a Word paragraph or table; when the source puts the next form's
+    title in the same paragraph as this form's last line, end before that paragraph."""
+    from .. import artifact_store
+    from ..tools.docx_ops import _source_element_lines
+
+    if not name.lower().endswith('.docx'):
+        return hi
+    elements = _source_element_lines(artifact_store.sources_dir(tid) / name)
+    if not any(start <= hi < end for _, start, end in elements):
+        return hi
+    inside = [end for _, start, end in elements if lo <= start and end <= hi]
+    return max(inside) if inside else hi
+
+
 def check_format_analysis(tid, content):
+    from .source_evidence import citation
+    from .writing_plan import template_range
+
     entries = analysis_deliverables(content)
     data = lot_analysis.sources(tid)
     structure = format_outline(tid, content, data)
     names = list(data)
     projected = {index: {'title': row['交付项'], 'kind': row['交付形态'],
                          'state': '待确认' if row['适用'] == '有条件' else row['适用'],
-                         'evidence': list(citation_ranges(row['依据'], names, {'file': None}))}
+                         'evidence': list(citation_ranges(row['依据'], names, {'file': None})),
+                         'template_title': row['表样标题'].strip() if row['交付形态'] == '格式件' else ''}
                  for index, row in enumerate(entries)}
     rows, issues = [], []
     keys = set()
@@ -481,17 +578,27 @@ def check_format_analysis(tid, content):
             spans = [(int(m[2]), int(m[3] or m[2])) for m in refs if int(m[1]) == ordinal]
             if spans:
                 directory_anchors.update((name, line) for line in volume_directory(data[name]['lines'], spans, file['title']))
+    skip = {(name, lo) for row in projected.values() for name, lo, hi in row['evidence'] if lo == hi}
+    titles = [row['template_title'] for row in projected.values() if row['kind'] == '格式件' and row['template_title']]
     for row in projected.values():
+        if row['kind'] == '格式件':
+            derived = derive_form_range(data, row['template_title'], [t for t in titles if t != row['template_title']], skip)
+            if derived:
+                derived = (derived[0], derived[1], whole_word_end(tid, *derived))
+                row['evidence'] = [ref for ref in row['evidence'] if ref[1] == ref[2]] + [derived]
+            elif row['template_title']:
+                issues.append(f'「{row["title"]}」的表样标题「{row["template_title"]}」在原文中找不到对应的标题行；请照抄表样标题所在行的原文')
+                continue
         refs = row['evidence']
         key = title_key(row['title'])
         if row['kind'] != '递交' and is_submission_copy(row['title']):
             issues.append(submission_copy_error(row['title']) + '，交付形态填「递交」或移到递交解读')
             continue
         if key in keys:
-            issues.append(f'「{row["title"]}」重复；同一交付项只登记一行，义务行与表样行段都写在这一行的依据列，用分号分隔')
+            issues.append(f'「{row["title"]}」重复；同一交付项只登记一行，义务行都写在这一行的依据列，用分号分隔')
         keys.add(key)
         forms = list(dict.fromkeys(tuple(ref) for ref in refs
-                                  if row['kind'] == '格式件' and template_begins(data, *ref, row['title'])))
+                                  if row['kind'] == '格式件' and template_begins(data, *ref, row['template_title'])))
         forms = [form for form in forms if (form[0], form[1]) not in directory_anchors]
         if is_response_checklist(row['title']) and row['kind'] == '格式件' and not forms:
             issues.append(f'「{row["title"]}」引用的是组成清单标题，无独立原表样时形态填正文')
@@ -499,7 +606,15 @@ def check_format_analysis(tid, content):
         if row['kind'] == '格式件' and any((name, lo) in directory_anchors and hi > lo for name, lo, hi in refs) and not forms:
             issues.append(f'交付项「{row["title"]}」的行段从分册目录条目开始。目录义务可引单行；表样须另引实际附件标题至表尾。')
         if row['kind'] == '格式件' and len(forms) != 1:
-            issues.append('原表样须引用从实际标题到签章栏的唯一区段：' + row['title'])
+            heads = '；'.join(template_head(data, names, *ref) for ref in refs if ref[1] < ref[2])
+            issues.append(f'「{row["title"]}」的原表样须引用唯一的完整区段（从附件标题行或其下一行开始，到签章栏结束），表样标题照抄附件标题行原文'
+                          f'（当前表样标题「{row["template_title"]}」）' + (f'；引用区段开头为 {heads}' if heads else '；依据列缺少表样行段'))
+        for name, lo, hi in forms if len(forms) == 1 and forms[0][0].lower().endswith('.docx') else []:
+            # The outline stage registers the same range with this check; reject it here, where it can still be fixed.
+            try:
+                template_range(tid, name, f'L{lo}-L{hi}', citation({'name': name, 'start': lo, 'end': hi}))
+            except ValueError as error:
+                issues.append(f'「{row["title"]}」的表样区段 {reference_ids(names, [(name, lo, hi)])[0]}：{error}')
         if not refs:
             issues.append('交付项缺少原文依据：' + row['title'])
         rows.append({**row, 'evidence': reference_ids(names, refs), 'template': reference_ids(names, forms)})

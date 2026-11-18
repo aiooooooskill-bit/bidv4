@@ -13,6 +13,7 @@ export const inject=['agents','tools','subprocess','subagents','llm','systemProm
 import {taskForAgent} from './conversations.mjs';
 import {chapterTools} from './execution-guard.mjs';
 import {analysisAssignment,assignAnalysisWorker,runAnalysisLanes,checkFormatRetry} from './analysis-scheduler.mjs';
+const failedAnalyses=new Map();
 import {assignPreparationWorker,parentSessionOf} from './preparation-workers.mjs';
 import {analysisNotes,notePage,reviewNotes,reconcileNotes} from './analysis-notes.mjs';
 import {analysisDocuments,analysisWorkerCommon,analysisWorkerTopic} from './analysis-topics.mjs';
@@ -39,7 +40,6 @@ export async function transcribe(ctx,prepared,exec){
  return business(ctx,'ocr_finish',{plan:prepared.plan,outputs},{signal:exec.signal});
 }
 export async function apply(ctx){
- const formatStops=new Map();
  const sourceReadPipeline=new ToolExecutionPipeline(ctx);
  const bodySlots=new BodyTaskSlots(()=>ctx.subagents.config.maxActiveSubagents.get());
  const installed=new Map();
@@ -77,10 +77,7 @@ export async function apply(ctx){
     if(assignment?.current==='requirements-format' && parameters.document===assignment.current &&
        ['write_analysis','write_lot_analysis'].includes(definition.name) && error instanceof BusinessError && error.status===422){
      const stop=checkFormatRetry(assignment,error.message);
-     if(stop){
-      formatStops.set(taskId,{action:assignment.actionId,reason:stop.message});
-      assignment.fail(stop);
-     }
+     if(stop)assignment.fail(stop);
     }
     throw error;
    }
@@ -172,11 +169,10 @@ export async function apply(ctx){
   const tid=taskOf(exec.agent),path=resolve(dataRoot,'actions',tid,'latest.json');
   const record=JSON.parse(await readFile(path,'utf8'));
   if(record.kind!=='analyse'||record.session_id!==exec.agent.session.id||record.stopped_at||record.end_seq!=null)throw new BusinessError(409,'当前解读已停止或变化');
+  // One failed parallel round ends this action; rerunning every topic would repeat the same blocker.
+  if(failedAnalyses.has(record.action_id))throw new BusinessError(409,'本轮并行解读已失败，不能自动重跑：'+failedAnalyses.get(record.action_id)+'。主线程立即结束本轮，由用户在页面查看原因后重新发起');
   const state=await business(ctx,'state',{task_id:tid},{signal:exec.signal});
-  const stopped=formatStops.get(tid);
-  if(stopped?.action===record.action_id)throw new BusinessError(409,stopped.reason);
-  formatStops.delete(tid);
-  await runAnalysisLanes(async(queue,signal,fail)=>{
+  try{await runAnalysisLanes(async(queue,signal,fail)=>{
    const childId=randomUUID(),readId=record.action_id+'_'+childId;
    const assignment={taskId:tid,actionId:record.action_id,parentId:record.session_id,documents:[],current:null,readId,saved:new Set(),queue,state,fail};
    const release=assignAnalysisWorker(childId,assignment);let run;
@@ -189,7 +185,7 @@ export async function apply(ctx){
     if(result.stopReason!=='completed')throw await subagentFailure(ctx,run,result,'解读子任务未完成');
     if(assignment.current&&!assignment.saved.has(assignment.current))throw new Error('解读子任务未保存：'+assignment.current);
    }finally{try{await run?.dispose()}finally{release()}}
-  },{signal:exec.signal});
+  },{signal:exec.signal})}catch(error){if(!exec.signal.aborted)failedAnalyses.set(record.action_id,error.message);throw error}
   return {completed:analysisDocuments,instruction:'本轮并行解读已完成，主线程立即结束本轮，由程序推进下一阶段；不再识别标项、读取或重写解读文件。'};
  }});
  registerNative({name:'run_preparation_writer',description:'由程序派发专用写手完成写作指引或单包关键事实与承诺。user_facts仅逐字转交本会话用户已给的相关事实或要求，不得概括改写。承诺写手返回待用户确认事项时主线程原样一次提问并停轮。',

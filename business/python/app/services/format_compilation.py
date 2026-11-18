@@ -48,22 +48,29 @@ class FormatCompilation(Strict):
 
 
 _TITLE_QUOTES = str.maketrans({'“': '"', '”': '"', '‘': "'", '’': "'"})
+_TITLE_END = r'（(《》」】：:；;。'
 
 
-def _comparison_title(text):
-    # Fold width variants only. Other compatibility characters can identify different forms.
+def _fold_width(text):
+    """Fold width variants and quotes only; other compatibility characters can identify different forms."""
     folded = ''.join(unicodedata.normalize('NFKC', char)
                      if unicodedata.decomposition(char).startswith(('<wide>', '<narrow>')) else char
                      for char in text.translate(_TITLE_QUOTES))
-    return ''.join(unicodedata.normalize('NFC', folded).split())
+    return unicodedata.normalize('NFC', folded)
 
 
-def _matches_heading(title, raw):
+def _comparison_title(text):
+    """Compare source and model text after folding width and quotes and dropping spaces; the source is never
+    rewritten. Spaces are not a title boundary: tender titles such as 「附件十六  无利益冲突……」 contain them."""
+    return ''.join(_fold_width(text).split())
+
+
+_fold = _comparison_title
+
+
+def _heading_texts(raw):
     from markdown_it.rules_block.table import escapedSplit
 
-    title = _comparison_title(title)
-    if not title:
-        return False
     cells = escapedSplit(raw) if raw.lstrip().startswith('|') else [raw]
     for cell in cells:
         literal = markdown_text(re.sub(r'^\s*(?:[-+*]|#{1,6})\s+', '', cell)).strip()
@@ -73,12 +80,70 @@ def _matches_heading(title, raw):
         form = re.sub(r'^格式[一二三四五六七八九十百\d]+[、.：:]?\s+', '', unnumbered)
         for text in (literal, unnumbered, form):
             for candidate in (text, text.lstrip('《「【')):
-                candidate = _comparison_title(candidate)
-                if candidate.startswith(title):
-                    tail = candidate[len(title):].lstrip()
-                    if not tail or tail[0] in '（(《》」】：:；;。':
-                        return True
+                yield candidate
+
+
+def _matches_heading(title, raw):
+    title = _fold(title)
+    if not title:
+        return False
+    for candidate in map(_fold, _heading_texts(raw)):
+        if candidate.startswith(title):
+            tail = candidate[len(title):]
+            if not tail or re.match(f'[{_TITLE_END}]', tail):
+                return True
     return False
+
+
+def _letters(text):
+    return re.sub(r'[^\w㐀-鿿]', '', text)
+
+
+def _unnumbered_texts(raw):
+    """Outline titles drop the list's own numbering, so only number-free readings of the cell count."""
+    return [text for text in _heading_texts(raw) if strip_title_number(text) == text]
+
+
+def _name_end(candidate, title):
+    """Where the source text ends once it has spelled out the title, skipping the spaces the title may omit."""
+    count = 0
+    for index, char in enumerate(candidate):
+        if count == len(title):
+            return index
+        if char.isspace():
+            continue
+        if char != title[count]:
+            return None
+        count += 1
+    return len(candidate) if count == len(title) else None
+
+
+def title_covered(title, requirement, raw):
+    """The title is the whole source name, ending where the source itself breaks off (a space, bracket or colon);
+    whatever the source cell says after it must appear in the requirement."""
+    title, rest = _fold(title), _letters(_fold(requirement))
+    if not title:
+        return False
+    for text in _unnumbered_texts(raw):
+        candidate = re.sub(r'\s+', ' ', _fold_width(text)).strip()
+        end = _name_end(candidate, title)
+        if end is None:
+            continue
+        tail = candidate[end:]
+        if (not tail or tail[0].isspace() or tail[0] in _TITLE_END) and _letters(_fold(tail)) in rest:
+            return True
+    return False
+
+
+def heading_candidates(raw):
+    """Names the source line itself offers, cut at its first space or at its first bracket or colon, for error replies."""
+    found = []
+    for candidate in _unnumbered_texts(raw):
+        head = re.split(f'[{_TITLE_END}]', candidate, maxsplit=1)[0].strip()
+        for title in (head.split()[0] if head.split() else '', re.sub(r'\s+', ' ', head)):
+            if title and not re.fullmatch(r'[\d/\-—.、]+', title) and title not in found:
+                found.append(title)
+    return found
 
 
 def report(tid, submission):
