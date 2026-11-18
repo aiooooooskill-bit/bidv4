@@ -12,7 +12,7 @@ export const name='bid-business-tools';
 export const inject=['agents','tools','subprocess','subagents','llm','systemPrompt','sessionQuery'];
 import {taskForAgent} from './conversations.mjs';
 import {chapterTools} from './execution-guard.mjs';
-import {analysisAssignment,assignAnalysisWorker,runAnalysisLanes} from './analysis-scheduler.mjs';
+import {analysisAssignment,assignAnalysisWorker,runAnalysisLanes,checkFormatRetry} from './analysis-scheduler.mjs';
 import {assignPreparationWorker,parentSessionOf} from './preparation-workers.mjs';
 import {analysisNotes,notePage,reviewNotes,reconcileNotes} from './analysis-notes.mjs';
 import {analysisDocuments,analysisWorkerCommon,analysisWorkerTopic} from './analysis-topics.mjs';
@@ -39,6 +39,7 @@ export async function transcribe(ctx,prepared,exec){
  return business(ctx,'ocr_finish',{plan:prepared.plan,outputs},{signal:exec.signal});
 }
 export async function apply(ctx){
+ const formatStops=new Map();
  const sourceReadPipeline=new ToolExecutionPipeline(ctx);
  const bodySlots=new BodyTaskSlots(()=>ctx.subagents.config.maxActiveSubagents.get());
  const installed=new Map();
@@ -67,7 +68,24 @@ export async function apply(ctx){
    if(typeof parameters.content_md!=='string'||!parameters.content_md.trim())throw new BusinessError(422,'待澄清清单须传完整的 content_md');
    parameters={...parameters,content_md:reconcileNotes(parameters.content_md,assignment.noteReviews)};
   }
-  let active;try{active=JSON.parse(await readFile(resolve(dataRoot,'actions',taskId,'latest.json'),'utf8'))}catch(e){if(e.code!=='ENOENT')throw e}if(active?.kind==='review'&&active.end_seq==null&&!active.stopped_at&&definition.name!=='read_artifact')throw new Error('审查阶段不允许调用此业务写入工具');if(!['publish_artifact','assemble_tender','update_task_progress','docx_section_create','docx_material_inject','docx_source_inject','docx_image_insert','docx_comment_add','docx_diagram_insert','docx_html_figure','edit_docx','docx_section_repartition','docx_assemble_volume'].includes(definition.name))return toolResult(definition.name,await business(ctx,'tool',{name:definition.name,parameters},{signal:exec.signal,taskId,sessionId:parentSessionOf(exec.agent),callId:exec.callId,readId:analysisAssignment(exec.agent)?.readId}));const key=createHash('sha256').update(exec.agent.session.id+':'+exec.callId).digest('hex');const dir=resolve(dataRoot,'tool-receipts',taskId);await mkdir(dir,{recursive:true});const path=resolve(dir,key+'.json');
+  let active;try{active=JSON.parse(await readFile(resolve(dataRoot,'actions',taskId,'latest.json'),'utf8'))}catch(e){if(e.code!=='ENOENT')throw e}if(active?.kind==='review'&&active.end_seq==null&&!active.stopped_at&&definition.name!=='read_artifact')throw new Error('审查阶段不允许调用此业务写入工具');
+  if(!['publish_artifact','assemble_tender','update_task_progress','docx_section_create','docx_material_inject','docx_source_inject','docx_image_insert','docx_comment_add','docx_diagram_insert','docx_html_figure','edit_docx','docx_section_repartition','docx_assemble_volume'].includes(definition.name)){
+   try{
+    const value=await business(ctx,'tool',{name:definition.name,parameters},{signal:exec.signal,taskId,sessionId:parentSessionOf(exec.agent),callId:exec.callId,readId:assignment?.readId});
+    return toolResult(definition.name,value);
+   }catch(error){
+    if(assignment?.current==='requirements-format' && parameters.document===assignment.current &&
+       ['write_analysis','write_lot_analysis'].includes(definition.name) && error instanceof BusinessError && error.status===422){
+     const stop=checkFormatRetry(assignment,error.message);
+     if(stop){
+      formatStops.set(taskId,{action:assignment.actionId,reason:stop.message});
+      assignment.fail(stop);
+     }
+    }
+    throw error;
+   }
+  }
+  const key=createHash('sha256').update(exec.agent.session.id+':'+exec.callId).digest('hex');const dir=resolve(dataRoot,'tool-receipts',taskId);await mkdir(dir,{recursive:true});const path=resolve(dir,key+'.json');
   let receipt;try{receipt=JSON.parse(await readFile(path,'utf8'))}catch(e){if(e.code!=='ENOENT')throw e}
   if(receipt?.result!==undefined)return toolResult(definition.name,receipt.result);
   if(receipt)throw new Error('该工具的上次结果不确定，请先读取实际成果再决定下一步，不能直接重复写入');
@@ -155,9 +173,12 @@ export async function apply(ctx){
   const record=JSON.parse(await readFile(path,'utf8'));
   if(record.kind!=='analyse'||record.session_id!==exec.agent.session.id||record.stopped_at||record.end_seq!=null)throw new BusinessError(409,'当前解读已停止或变化');
   const state=await business(ctx,'state',{task_id:tid},{signal:exec.signal});
-  await runAnalysisLanes(async(queue,signal)=>{
+  const stopped=formatStops.get(tid);
+  if(stopped?.action===record.action_id)throw new BusinessError(409,stopped.reason);
+  formatStops.delete(tid);
+  await runAnalysisLanes(async(queue,signal,fail)=>{
    const childId=randomUUID(),readId=record.action_id+'_'+childId;
-   const assignment={taskId:tid,actionId:record.action_id,parentId:record.session_id,documents:[],current:null,readId,saved:new Set(),queue,state};
+   const assignment={taskId:tid,actionId:record.action_id,parentId:record.session_id,documents:[],current:null,readId,saved:new Set(),queue,state,fail};
    const release=assignAnalysisWorker(childId,assignment);let run;
    try{
     await recordEvidenceReads(tid,readId,{sources:{},coverage:{},invalid:false});

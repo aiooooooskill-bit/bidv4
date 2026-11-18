@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 import re
+import unicodedata
 from typing import Annotated, Literal
 
 from pydantic import Field, StringConstraints
@@ -46,9 +47,23 @@ class FormatCompilation(Strict):
     notes: str = ''
 
 
+_TITLE_QUOTES = str.maketrans({'“': '"', '”': '"', '‘': "'", '’': "'"})
+
+
+def _comparison_title(text):
+    # Fold width variants only. Other compatibility characters can identify different forms.
+    folded = ''.join(unicodedata.normalize('NFKC', char)
+                     if unicodedata.decomposition(char).startswith(('<wide>', '<narrow>')) else char
+                     for char in text.translate(_TITLE_QUOTES))
+    return ''.join(unicodedata.normalize('NFC', folded).split())
+
+
 def _matches_heading(title, raw):
     from markdown_it.rules_block.table import escapedSplit
 
+    title = _comparison_title(title)
+    if not title:
+        return False
     cells = escapedSplit(raw) if raw.lstrip().startswith('|') else [raw]
     for cell in cells:
         literal = markdown_text(re.sub(r'^\s*(?:[-+*]|#{1,6})\s+', '', cell)).strip()
@@ -58,6 +73,7 @@ def _matches_heading(title, raw):
         form = re.sub(r'^格式[一二三四五六七八九十百\d]+[、.：:]?\s+', '', unnumbered)
         for text in (literal, unnumbered, form):
             for candidate in (text, text.lstrip('《「【')):
+                candidate = _comparison_title(candidate)
                 if candidate.startswith(title):
                     tail = candidate[len(title):].lstrip()
                     if not tail or tail[0] in '（(《》」】：:；;。':

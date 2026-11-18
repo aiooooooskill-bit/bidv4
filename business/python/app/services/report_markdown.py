@@ -144,8 +144,29 @@ def render(report, *, task_id, action_id, mode):
             line_refs[reference] = source_evidence.bind_line_reference(task_id,mode,reference,action_id)
         return line_refs[reference]
     line_errors=[]
+    source_lines = {}
+    volume_candidates = {}
     for table in report['tables']:
         for row_number,row in enumerate(table['rows'],1):
+            outline = (mode == 'analysis' and len(row['cells']) == len(table['columns'])
+                       and {'层级', '标题'} <= set(table['columns']))
+            if outline:
+                title = row['cells'][table['columns'].index('标题')]
+                if row['cells'][table['columns'].index('层级')] == '文件':
+                    from .outline_reconciliation import volume_directory
+                    volume_candidates = {}
+                    by_source = {}
+                    for ref in row['evidence_ids']:
+                        found = re.fullmatch(r'd(\d+)L(\d+)(?:-L(\d+))?', ref)
+                        if found and 0 < int(found[1]) <= len(docs):
+                            by_source.setdefault(int(found[1]), []).append((int(found[2]), int(found[3] or found[2])))
+                    for ordinal, refs in by_source.items():
+                        if ordinal not in source_lines:
+                            source_lines[ordinal] = split_source_lines(source_evidence._text(docs[ordinal-1])[0])
+                        lines = source_lines[ordinal]
+                        safe_refs = [(lo, hi) for lo, hi in refs if 0 < lo <= hi <= len(lines)]
+                        for line, name in volume_directory(lines, safe_refs, title).items():
+                            volume_candidates[f'd{ordinal}L{line}'] = name
             for field in reference_fields:
                 bound=[]; failures=[]
                 for reference in row[field]:
@@ -161,7 +182,24 @@ def render(report, *, task_id, action_id, mode):
                             value=source_evidence.resolve(task_id,key,mode)[0]
                             if value['document_ordinal']==int(m[1]) and value['start']<=int(m[2]) and value['end']>=int(m[4] or m[2]):
                                 covered=True;break
-                    if not covered:line_errors.append(f'{table["heading"]}第{row_number}行「{row["cells"][0]}」：{error.detail}')
+                    if not covered:
+                        label = row['cells'][0]
+                        detail = error.detail
+                        if outline:
+                            label = row['cells'][table['columns'].index('标题')]
+                            from .format_compilation import _matches_heading
+                            hints = [f'{key} {name}' for key, name in volume_candidates.items() if _matches_heading(label, name)]
+                            if hints:
+                                detail += '。本册目录候选：' + '、'.join(hints)
+                                if m and int(m[1]) in source_lines:
+                                    lines = source_lines[int(m[1])]
+                                    near = [f'd{m[1]}L{i+1} {lines[i][:80]}' for i in range(
+                                        max(0, int(m[2])-4), min(len(lines), int(m[2])+2))
+                                        if _matches_heading(label, lines[i]) and f'd{m[1]}L{i+1}' not in volume_candidates]
+                                    if near:
+                                        detail += '；所引位置附近的同名标题（核对表样用）：' + '、'.join(near)
+                            detail += '。此格填写所属分册目录中列出该标题的单行；后附表样行段填交付项。'
+                        line_errors.append(f'{table["heading"]}第{row_number}行「{label}」：{detail}')
                 row[field]=bound
     def bind_note(match):
         try:return bind_line(match[0])

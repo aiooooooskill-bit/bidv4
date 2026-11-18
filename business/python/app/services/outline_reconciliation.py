@@ -253,6 +253,36 @@ def _composition_lines(lines):
             yield line, title, len(styles)
 
 
+def volume_directory(lines, references, file_title):
+    """Only bind an explicitly cited volume label to its unique matching directory."""
+    from .format_compilation import _comparison_title
+    from ..tools.directory_direct import strip_title_number
+
+    labels = {_comparison_title(lines[lo - 1]) for lo, hi in references if lo == hi}
+    starts = []
+    normalized_file = _comparison_title(file_title)
+    for i, raw in enumerate(lines[:-1]):
+        if raw.strip().replace(' ', '').replace('　', '') != '目录':
+            continue
+        label = _comparison_title(lines[i + 1])
+        if not re.fullmatch(r'\(?第[一二三四五六七八九十百0-9]+册:.+\)?', label):
+            continue
+        if label in labels or label in normalized_file or normalized_file == label.strip('()'):
+            starts.append(i + 1)
+    if len(starts) != 1:
+        return {}
+    items = {}
+    for i in range(starts[0] + 1, len(lines)):
+        raw = lines[i].strip()
+        if not raw:
+            continue
+        match = re.match(r'^(\d+)[）)]', raw)
+        if not match or int(match[1]) != len(items) + 1:
+            break
+        items[i + 1] = strip_title_number(raw)
+    return items
+
+
 def format_outline(tid, content, data=None):
     from . import lots
     from .format_compilation import _matches_heading
@@ -266,6 +296,8 @@ def format_outline(tid, content, data=None):
     in_book_checklists = {title_key(title) for _, _, title, _ in listed if is_response_checklist(title)}
     rows = []
     anchors = {}
+    volume_items = {}
+    missing_volume = {}
     siblings = []
     for row in analysis_outline(content):
         refs = list(citation_ranges(row['依据'], names, {'file': None}))
@@ -280,15 +312,27 @@ def format_outline(tid, content, data=None):
         if level == '文件':
             if title_key(title) in in_book_checklists:
                 raise ValueError('资料清单须归入响应文件的正文大纲，不能登记为文件：' + title)
+            volume_items = {}
+            for name in dict.fromkeys(ref[0] for ref in refs):
+                items = volume_directory(data[name]['lines'], [(lo, hi) for source, lo, hi in refs if source == name], title)
+                volume_items.update({(name, line): label for line, label in items.items()})
+            missing_volume.update(volume_items)
             siblings = [({}, set())]
         else:
             matches = [(name, lo) for name, lo, hi in refs
                        if lo == hi and _matches_heading(title, data[name]['lines'][lo - 1])]
-            if len(matches) != 1:
-                raise ValueError(f'结构大纲「{title}」须引用实际清单标题所在单行，并使用原文标题')
+            candidates = [(name, line) for (name, line), label in volume_items.items()
+                          if _matches_heading(title, label)]
+            if len(matches) != 1 or candidates and matches[0] not in candidates:
+                hints = '、'.join(f'{reference_ids(names, [(name, line, line)])[0]} {data[name]["lines"][line-1][:90]}'
+                                 for name, line in candidates)
+                raise ValueError(f'结构大纲「{title}」须引用实际清单标题所在单行，并使用原文标题。'
+                                 f'当前依据：{row["依据"]}。本册目录候选：{hints or "未唯一定位，请回读所属分册的目录"}。表样范围填入交付项。')
             name, line = matches[0]
             if (name, line) in anchors:
                 raise ValueError(f'结构大纲重复引用同一清单条目：{title}')
+            if (name, line) in volume_items and level == "1":
+                missing_volume.pop((name, line), None)
             depth = int(level)
             siblings = siblings[:depth]
             source_order, titles = siblings[-1]
@@ -325,6 +369,8 @@ def format_outline(tid, content, data=None):
         if actual_depth != depth or position <= previous.get(name, -1):
             issues.append(label)
         previous[name] = position
+    missing.extend(f'{reference_ids(names, [(name, line, line)])[0]}「{title}」'
+                   for (name, line), title in missing_volume.items())
     if missing:
         raise ValueError('结构大纲漏登原文组成清单：' + '、'.join(missing)
                          + '。请保留已核对的其他大纲条目与交付清单，只补齐缺项')
@@ -426,6 +472,15 @@ def check_format_analysis(tid, content):
                  for index, row in enumerate(entries)}
     rows, issues = [], []
     keys = set()
+    directory_anchors = set()
+    for file in structure:
+        if file['level'] != '文件':
+            continue
+        for ordinal, name in enumerate(names, 1):
+            refs = [re.fullmatch(RANGE, ref) for ref in file['evidence']]
+            spans = [(int(m[2]), int(m[3] or m[2])) for m in refs if int(m[1]) == ordinal]
+            if spans:
+                directory_anchors.update((name, line) for line in volume_directory(data[name]['lines'], spans, file['title']))
     for row in projected.values():
         refs = row['evidence']
         key = title_key(row['title'])
@@ -437,9 +492,12 @@ def check_format_analysis(tid, content):
         keys.add(key)
         forms = list(dict.fromkeys(tuple(ref) for ref in refs
                                   if row['kind'] == '格式件' and template_begins(data, *ref, row['title'])))
+        forms = [form for form in forms if (form[0], form[1]) not in directory_anchors]
         if is_response_checklist(row['title']) and row['kind'] == '格式件' and not forms:
             issues.append(f'「{row["title"]}」引用的是组成清单标题，无独立原表样时形态填正文')
             continue
+        if row['kind'] == '格式件' and any((name, lo) in directory_anchors and hi > lo for name, lo, hi in refs) and not forms:
+            issues.append(f'交付项「{row["title"]}」的行段从分册目录条目开始。目录义务可引单行；表样须另引实际附件标题至表尾。')
         if row['kind'] == '格式件' and len(forms) != 1:
             issues.append('原表样须引用从实际标题到签章栏的唯一区段：' + row['title'])
         if not refs:
