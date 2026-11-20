@@ -7,11 +7,10 @@ from ..source_lines import split_source_lines
 from .errors import BusinessError
 
 
-def model_markdown(content,mode='analysis',documents=None):
+def review_markdown(content, documents=None):
     """Accept ordinary model-authored tables, replacing only their ID columns.
 
-    IDs are an input protocol, never persisted Markdown. Business values and
-    existing notes still pass through the shared presentation contract.
+    Review evidence keeps separate tender and bid roles.
     """
     if not isinstance(content,str) or not content.strip():raise BusinessError(422,'content_md须为完整Markdown文本')
     from .source_evidence import LINE_REFERENCE_TOKEN
@@ -27,24 +26,6 @@ def model_markdown(content,mode='analysis',documents=None):
         return f'd{candidates[0]}L{match["start"]}'+(f'-L{match["end"]}' if match['end'] else '')
     lines=content.splitlines(keepends=True);tokens=parse_markdown(content)
     closing_tags=re.compile(r'(?:\s*</(?:content_md|function|tool_call)>)+\s*',re.I)
-    if mode == 'analysis':
-        # Markdown may join unindented closing tags to the preceding list item.
-        # Match physical lines so the rest of the paragraph stays intact.
-        suffix_lines=set()
-        for token in tokens:
-            if not token.map:
-                continue
-            if token.type == 'inline' or token.type == 'html_block' and closing_tags.fullmatch(token.content):
-                suffix_lines.update(line for line in range(*token.map)
-                                    if closing_tags.fullmatch(lines[line])
-                                    and (token.level <= 1 or lines[line].startswith('<')))
-        end=len(lines)
-        while end and (not lines[end-1].strip() or end-1 in suffix_lines):
-            end-=1
-        if any(line >= end for line in suffix_lines):
-            lines=lines[:end]
-            content=''.join(lines)
-            tokens=parse_markdown(content)
     if any(token.type in ('html_block','inline') and closing_tags.fullmatch(token.content) for token in tokens):
         raise BusinessError(422,'content_md含独立的工具协议结束标签，不属于业务MD；只移除这些标签，完整保留业务表格、文字说明及依据，不重写已正确内容')
     headings=[];title=None;consumed=set();tables=[];errors=[]
@@ -56,13 +37,12 @@ def model_markdown(content,mode='analysis',documents=None):
         else:headings.append((token.map,text))
     if not title:raise BusinessError(422,'content_md须以一个一级标题说明本节主题')
     table_tokens=[t for t in tokens if t.type=='table_open']
-    refs=['招标依据','投标依据'] if mode=='review' else ['依据']
+    refs=['招标依据','投标依据']
     def evidence_column(header):
         # Match combinations of generic citation terms, not project-specific wording.
         value=re.sub(r'\s+|[（(][^（）()]*[）)]','',header)
         if not re.fullmatch(r'(?:(?:招标|投标|文件|原文|来源|依据|出处|行号))+',value):return None
         if not re.search(r'依据|出处',value):return None
-        if mode=='analysis':return '依据' if not re.search(r'招标|投标',value) else None
         if ('招标' in value)==('投标' in value):return None
         return '招标依据' if '招标' in value else '投标依据'
     for (start,headers,rows),token in zip(iter_tables(content),table_tokens):
@@ -70,21 +50,6 @@ def model_markdown(content,mode='analysis',documents=None):
         for span,text in reversed(headings):
             if span[1]<=token.map[0] and not ''.join(lines[span[1]:token.map[0]]).strip():
                 heading=text;consumed.update(range(*span));break
-        # A single data row followed by a reference-only row is unambiguous.
-        if mode=='analysis' and not any(evidence_column(header)=='依据' for header in headers) and len(rows)==2:
-            first_line,first_cells=rows[0];ref_line,_=rows[1]
-            from markdown_it.rules_block.table import escapedSplit
-            def physical_cells(line):
-                parts=escapedSplit(lines[line-1].rstrip('\r\n'))
-                if parts and not parts[0].strip():parts=parts[1:]
-                if parts and not parts[-1].strip():parts=parts[:-1]
-                return parts
-            first_raw=physical_cells(first_line);ref_raw=physical_cells(ref_line)
-            if len(first_raw)==len(headers) and len(ref_raw)==1:
-                citation=ref_raw[0].strip();matches=list(reference_pattern.finditer(citation))
-                if matches and not reference_pattern.sub('',citation).strip(' \t；;,，、/（）()［］[]【】`*'):
-                    tables.append(dict(heading=heading,columns=headers,rows=[dict(cells=[cell.strip().replace('|','\\|') for cell in first_raw],evidence_ids=[normalize_reference(match,'tender') for match in matches])]))
-                    consumed.update(range(*token.map));continue
         indexes={name:[i for i,header in enumerate(headers) if evidence_column(header)==name] for name in refs}
         if len(headers)<=len(refs) or any(len(indexes[name])!=1 for name in refs):
             errors.append('第'+str(start)+'行表「'+(heading or '、'.join(headers))+'」须各有一列'+('、'.join(refs))+'，用于明确来源及行号；实际表头为'+ '、'.join(headers)+'。')
@@ -96,31 +61,21 @@ def model_markdown(content,mode='analysis',documents=None):
             raw_cells=escapedSplit(lines[line-1].rstrip('\r\n'))
             if not raw_cells[0].strip():raw_cells=raw_cells[1:]
             if raw_cells and not raw_cells[-1].strip():raw_cells=raw_cells[:-1]
-            # Some writers emit extra terminal delimiters. An empty cell past
-            # the declared columns carries no value and does not shift a column.
-            while mode == 'analysis' and len(raw_cells) > len(headers) and not raw_cells[-1].strip():
-                raw_cells.pop()
             if len(raw_cells)!=len(headers):
                 errors.append(f'第{line}行「{cells[0]}」实际{len(raw_cells)}列，所在表头{len(headers)}列（'+ '、'.join(headers)+f'），请补齐对应单元格或将条款移到列结构匹配的业务表，保留条款内容')
                 continue
             business_cells=[cell.strip().replace('|','\\|') for i,cell in enumerate(raw_cells) if i not in columns.values()]
-            inline_ids=[]
-            if mode=='analysis':
-                for i,cell in enumerate(business_cells):
-                    inline_ids.extend(normalize_reference(match,'tender') for match in reference_pattern.finditer(cell))
-                    cell=re.sub(r'[（(]\s*(?:'+reference_pattern.pattern+r')\s*[）)]', '', cell)
-                    business_cells[i]=reference_pattern.sub('',cell).strip()
             row={'cells':business_cells}
             for name in refs:
                 raw=cells[columns[name]].strip()
                 role={'依据':'tender','招标依据':'tender','投标依据':'bid'}[name]
                 ids=[normalize_reference(match,role) for match in reference_pattern.finditer(raw)]
                 remainder=reference_pattern.sub('',raw)
-                if not ids and not raw and not (inline_ids and name=='依据') and name!='投标依据':
+                if not ids and not raw and name!='投标依据':
                     errors.append(f'第{line}行「{row["cells"][0]}」{name}为空：如有原文依据，填写对应文件编号及实际行号（多文件分别填写）；如该内容来自页面选择、用户提供或仅为阅读范围，请保留内容并移到所有表格后的说明，不要编造行号')
                 if remainder.strip(' \t\r\n；;,，、/（）()［］[]【】`*'):
                     errors.append(f'第{line}行「{row["cells"][0]}」{name}包含非行号内容：依据列只填实际来源编号和行号，如 d1L12 或 d1L12-L15，多文件分别填写并以分号分隔；如果该行仅说明页面选择、用户提供的信息或阅读范围，请保留内容并移到所有表格后的说明，不要编造原文行号；已有有效依据请保留')
-                row[{'依据':'evidence_ids','招标依据':'tender_evidence_ids','投标依据':'bid_evidence_ids'}[name]]=list(dict.fromkeys(ids+(inline_ids if name=='依据' else [])))
+                row[{'依据':'evidence_ids','招标依据':'tender_evidence_ids','投标依据':'bid_evidence_ids'}[name]]=list(dict.fromkeys(ids))
             result.append(row)
         tables.append(dict(heading=heading,columns=[header for i,header in enumerate(headers) if i not in columns.values()],rows=result));consumed.update(range(*token.map))
     if errors:raise BusinessError(422,'本次依据单元格问题如下，请一次修正这些位置并保留全部业务表：\n'+'\n'.join(errors))
@@ -132,6 +87,9 @@ def model_markdown(content,mode='analysis',documents=None):
 
 def render(report, *, task_id, action_id, mode):
     """Generate business Markdown and its separate precise evidence bindings."""
+    if mode == 'analysis':
+        from .analysis_markdown import render_report
+        return render_report(task_id, report, action_id)
     from . import source_evidence
     from ..tools.analysis_report import AnalysisReport, ReviewReport
     schema=ReviewReport if mode=='review' else AnalysisReport
@@ -144,29 +102,8 @@ def render(report, *, task_id, action_id, mode):
             line_refs[reference] = source_evidence.bind_line_reference(task_id,mode,reference,action_id)
         return line_refs[reference]
     line_errors=[]
-    source_lines = {}
-    volume_candidates = {}
     for table in report['tables']:
         for row_number,row in enumerate(table['rows'],1):
-            outline = (mode == 'analysis' and len(row['cells']) == len(table['columns'])
-                       and {'层级', '标题'} <= set(table['columns']))
-            if outline:
-                title = row['cells'][table['columns'].index('标题')]
-                if row['cells'][table['columns'].index('层级')] == '文件':
-                    from .outline_reconciliation import volume_directory
-                    volume_candidates = {}
-                    by_source = {}
-                    for ref in row['evidence_ids']:
-                        found = re.fullmatch(r'd(\d+)L(\d+)(?:-L(\d+))?', ref)
-                        if found and 0 < int(found[1]) <= len(docs):
-                            by_source.setdefault(int(found[1]), []).append((int(found[2]), int(found[3] or found[2])))
-                    for ordinal, refs in by_source.items():
-                        if ordinal not in source_lines:
-                            source_lines[ordinal] = split_source_lines(source_evidence._text(docs[ordinal-1])[0])
-                        lines = source_lines[ordinal]
-                        safe_refs = [(lo, hi) for lo, hi in refs if 0 < lo <= hi <= len(lines)]
-                        for line, name in volume_directory(lines, safe_refs, title).items():
-                            volume_candidates[f'd{ordinal}L{line}'] = name
             for field in reference_fields:
                 bound=[]; failures=[]
                 for reference in row[field]:
@@ -185,20 +122,6 @@ def render(report, *, task_id, action_id, mode):
                     if not covered:
                         label = row['cells'][0]
                         detail = error.detail
-                        if outline:
-                            label = row['cells'][table['columns'].index('标题')]
-                            from .format_compilation import _matches_heading
-                            hints = [f'{key} {name}' for key, name in volume_candidates.items() if _matches_heading(label, name)]
-                            if hints:
-                                detail += '。本册目录候选：' + '、'.join(hints)
-                                if m and int(m[1]) in source_lines:
-                                    lines = source_lines[int(m[1])]
-                                    near = [f'd{m[1]}L{i+1} {lines[i][:80]}' for i in range(
-                                        max(0, int(m[2])-4), min(len(lines), int(m[2])+2))
-                                        if _matches_heading(label, lines[i]) and f'd{m[1]}L{i+1}' not in volume_candidates]
-                                    if near:
-                                        detail += '；所引位置附近的同名标题（核对表样用）：' + '、'.join(near)
-                            detail += '。此格填写所属分册目录中列出该标题的单行；后附表样在交付项填写表样标题。'
                         line_errors.append(f'{table["heading"]}第{row_number}行「{label}」：{detail}')
                 row[field]=bound
     def bind_note(match):
@@ -273,17 +196,13 @@ def render(report, *, task_id, action_id, mode):
     return result,source_evidence.bind(task_id,result,mode,groups,action_id,paragraph_groups)
 
 
-def save_analysis(tid,session,document,report):
-    from . import source_evidence, lots, lot_analysis, outline_requirements
+def save_analysis(tid,session,document,content):
+    from . import source_evidence, lots, lot_analysis, analysis_markdown
     from .. import artifact_store
     record=source_evidence.active(tid,session)
     if record['kind'] not in ('discover','analyse'):raise BusinessError(409,'请先启动解读')
     if document not in lot_analysis.DOCUMENTS or record['kind']=='discover' and document!='structure':raise BusinessError(422,'当前阶段不允许写入此解读文档')
-    content,binding=render(report,task_id=tid,action_id=record['action_id'],mode='analysis')
-    try:
-        outline_requirements.check_analysis_table(document, content, tid)
-    except ValueError as error:
-        raise BusinessError(422, str(error)) from error
+    content,binding=analysis_markdown.bind(tid,content,record['action_id'])
     from .. import runctx
     run=runctx.current_run()
     read_id=run.read_id if run else None
@@ -294,7 +213,6 @@ def save_analysis(tid,session,document,report):
     lot=lots.info(tid)
     if lot:
         lot_analysis.scope(tid)
-        if lot['label'] not in report['title']:raise BusinessError(422,'多包解读标题须包含当前包完整名称')
     source_evidence.publish(tid,'analysis/'+document+'.md',content,binding)
     if lot:
         import json
@@ -302,7 +220,7 @@ def save_analysis(tid,session,document,report):
         target=artifact_store.meta_dir(tid)/'lot-analysis'/(document+'.json')
         target.parent.mkdir(parents=True,exist_ok=True)
         artifact_store._atomic_write(target,json.dumps(receipt,ensure_ascii=False))
-    return {'saved':'analysis/'+document+'.md','source_bound':True}
+    return {'saved':'analysis/'+document+'.md','source_bound':not binding['pending'], 'pending_references':binding['pending']}
 
 
 def prepare(content, sources, *, source_roles=None):
@@ -494,6 +412,8 @@ def analysis_sources(tid):
 
 
 def for_task(tid, kind, content, action_id=None):
+    if kind == 'analysis':
+        return content
     if kind == 'review':
         from .review import evidence_documents
         docs = list(evidence_documents(tid).values())
@@ -510,7 +430,7 @@ def analysis_status(tid):
     from .lot_analysis import DOCUMENTS
     issues = []
     try:
-        sources = analysis_sources(tid)
+        analysis_sources(tid)
         for name in DOCUMENTS:
             path = artifact_store.work_dir(tid) / 'analysis' / (name + '.md')
             if not path.is_file():
@@ -520,8 +440,6 @@ def analysis_status(tid):
                 content = path.read_text()
                 from .source_evidence import validate_markdown
                 validate_markdown(tid,content,'analysis',path='analysis/'+name+'.md')
-                if for_task(tid,'analysis',content) != content:
-                    issues.append(name + '最终MD未遵守表格在前、说明在后的标准')
             except BusinessError as error:
                 issues.append(name + '：' + error.detail)
     except BusinessError as error:

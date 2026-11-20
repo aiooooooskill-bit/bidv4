@@ -94,11 +94,6 @@ def _match_leaf(needle: str, leaves: list[tuple[str, str, str]]) -> tuple[str, s
     return vol, title, delivery
 
 
-def _preparation_markdown(task_id: str, relative: str) -> str:
-    path = artifact_store.work_dir(task_id) / relative
-    return path.read_text(encoding='utf-8') if path.is_file() else ''
-
-
 def _sibling_lines(
     task_id: str, content: dict, vols: list[str], own_titles: set[str]
 ) -> list[str]:
@@ -221,7 +216,7 @@ def dispatch_targets(desc: str, task_id: str) -> list[SectionTarget]:
     return targets
 
 
-def body_dispatch(desc: str, task_id: str, section_path=None) -> dict:
+def body_dispatch(desc: str, task_id: str, section_path=None, operation=None) -> dict:
     if section_path:
         _, content, _ = body_contract.load_directory(task_id)
         targets = [_section_target(item, content) for item in body_contract.body_nodes_for_task(task_id, content)] if content else []
@@ -231,7 +226,7 @@ def body_dispatch(desc: str, task_id: str, section_path=None) -> dict:
         targets = dispatch_targets(desc, task_id)
     if not targets:
         raise BusinessError(422, '正文任务首行须明确列出本次目录中的节名；存在未知或多义章节，尚未启动写手')
-    enriched = build_enriched_description(desc, task_id, targets=targets)
+    enriched = build_enriched_description(desc, task_id, targets=targets, operation=operation)
     if enriched is None:
         raise BusinessError(422, '正文派发上下文未生成，尚未启动写手；请核对本次指引及节名')
     return {'description': enriched, 'section_paths': [t.rel for t in targets]}
@@ -283,7 +278,7 @@ def _section_context_lines(task_id: str, target: SectionTarget, revision: bool) 
     return f"DOCX工具path：{rel}；validate_body.section：{rel}；文件工具路径：work/{rel}", lines
 
 
-def build_enriched_description(desc: str, task_id: str, *, targets=None) -> str | None:
+def build_enriched_description(desc: str, task_id: str, *, targets=None, operation=None) -> str | None:
     """瘦派发描述 → 补全派发说明；不适合拼装返回 None（调用方拒绝派发）。
 
     模型原话永远第一行（UI 子代理卡标题取首行）；其后是程序拼的上下文块。
@@ -305,7 +300,7 @@ def build_enriched_description(desc: str, task_id: str, *, targets=None) -> str 
         execution = config.data_dir() / 'actions' / task_id / 'latest.json'
         action = json.loads(execution.read_text()) if execution.is_file() else {}
         revision = action.get('kind') == 'revise'
-        read_only = action.get('read_only') is True
+        read_only = action.get('read_only') is True or operation == 'validate'
         start = '仅按原始要求读取指定现稿位置并逐节validate_body，完成后返回摘要' if read_only else '先docx_section_read读取现稿，按指定范围定向修订' if revision else '先核对本节用途与选材，按完整原件/整章注入，缺口加Word批注，不自行另写'
         chain = '按原始要求指定位置读取现稿→' if read_only else '读取现稿→按原始要求定向处理→' if revision else '建节→注入→改写→'
         if len(targets) == 1:
@@ -341,8 +336,10 @@ def build_enriched_description(desc: str, task_id: str, *, targets=None) -> str 
                 out.append(f"【第 {i} 节：{t.title}】")
                 out.append(path_line)
                 out.extend(ctx_lines)
-        promises = _preparation_markdown(task_id, body_contract.PROMISE_RELPATH)
-        out.extend(['当前关键事实与承诺 Markdown（只使用本节所需已确认值，未确认不得编造；报价一律不处理）：', promises or '未提供'])
+        if not revision and not read_only:
+            out.append('本节准备必须落实到实际正文：先逐项完成下列填写/默认响应，再整理必要名称。采用原文明示值，不自行换成更短时限或额外承诺。未知字段留空，实际docx_comment_add；不以批注替代已知值，不发问。')
+            for target in targets:
+                out.extend(['【本节事实、默认响应和批注任务：'+target.rel+'】', writing_plan.preparation_context(task_id, target.rel)])
         sibs = _sibling_lines(
             task_id, targets[0].content, [t.vol for t in targets], {t.title for t in targets}
         )
@@ -353,13 +350,28 @@ def build_enriched_description(desc: str, task_id: str, *, targets=None) -> str 
         if parsed:
             out.append('本任务实际解析稿路径（read直接使用，不要从来源名推测解析文件名；按上述出处行号局部读取）：')
             out.extend(str(p.relative_to(artifact_store.work_dir(task_id).parent)) for p in parsed)
-        if action.get('instruction'):
+        plans = {target.rel: action.get('template_replacements', {}).get(target.rel) for target in targets}
+        if any(plans.values()):
+            out.append('本轮主线程明确安排的模板块替换（只处理对应块）：' + json.dumps(plans, ensure_ascii=False))
+        for target in targets:
+            assessment = build_state.read(task_id).get('guide_assessments', {}).get(target.rel)
+            if assessment:
+                out.append('本节材料适用性台账结论：' + json.dumps(assessment, ensure_ascii=False))
+        if action.get('revision_items'):
+            revisions = [item for item in action['revision_items'] if item['path'] in {target.rel for target in targets}]
+            if {item['path'] for item in revisions} != {target.rel for target in targets}:
+                raise BusinessError(409, '本章没有对应的定向修订请求，未派发')
+            out.extend(['本章系统交回修订要求（仅执行所分配路径，不是用户新增事实）：',
+                        json.dumps([{key: item[key] for key in ('path', 'instruction', 'reason', 'evidence')} for item in revisions], ensure_ascii=False)])
+        elif action.get('instruction'):
             out.extend(['本轮页面原始要求（不能因派发摘要省略而丢失；仅在当前已分配章节内执行，主线程事项不由写手重复；后续用户明确修正优先）：', action['instruction']])
+        if not revision and not read_only:
+            out.append('本轮明确生成所分配章节，无需非空附加说明。新生成按当前要求处理；继续任务复用本链已完成内容，只补未完成范围。不能仅校验旧稿就声称重新生成，内容未变则如实报告核验复用。')
         if read_only:
             out.append('当前阶段：只读。仅完成本轮原始要求明确指定的读取、核验及逐节validate_body；现有规划、素材、主体快照、承诺与待办不扩大任务范围。不自动转为业务实质审查或追加取证，不修订、不插图、不新增批注。完成已分配范围后汇报真实操作、工具结果和仍有的待办，直接返回主线程。')
             return '\n'.join(out)
         if revision:
-            out.append('当前阶段：局部修订。先docx_section_read读取现稿；只修改本轮要求涉及的片段，保留未被点名的方案、标题、表格、时间单位和图片。删除未确认承诺时，改写该片段使句意完整，不得为规避校验清空整段方案。仅用户明确要求删除整段时使用delete；不创建、不注入、不重建，不把已有正文改成精简新稿。失败按工具返回的真实视图恢复，先核对原文是否已被替换，不猜段号。逐节validate_body并汇报全部待办，不把批注或规划缺口变成本轮新增任务。')
+            out.append('当前阶段：局部修订。先docx_section_read读取现稿；只修改本轮要求涉及的片段，保留未被点名的方案、标题、表格、时间单位和图片。删除未确认承诺时，改写该片段使句意完整，不得为规避校验清空整段方案。仅用户明确要求删除整段时使用delete；不创建、不整章重建；仅当上述主线程明确安排模板替换时使用docx_source_replace，来源及范围取当前台账。不自行追加材料或把现稿改成精简新稿。失败按工具返回的真实视图恢复，先核对原文是否已被替换，不猜段号。逐节validate_body并汇报全部待办，不把批注或规划缺口变成本轮新增任务。')
             return '\n'.join(out)
         # 写作方法论内联：写手子代理没有 SkillsMiddleware，此前每节都要自己
         # read_file 读一遍（205 次实测）；这段已在任务描述里，开局不必再读。

@@ -98,12 +98,9 @@ def status(tid):
         elif row['scope'] != lot['label'] or row['sources'] != basis or row['file_hash'] != page_flow.file_hash(path):
             missing.append(name + '内容、来源或包身份已变化')
         else:
-            from .report_markdown import prepare
             from .source_evidence import validate_markdown
             try:
                 validate_markdown(tid,path.read_text(),'analysis',path='analysis/'+name+'.md')
-                if prepare(path.read_text(), {n:len(v['lines']) for n,v in sources(tid).items()}) != path.read_text():
-                    missing.append(name + '最终MD未遵守表格优先标准')
             except BusinessError as error:
                 missing.append(name + '：' + error.detail)
     return {'ok': not missing, 'issues': missing}

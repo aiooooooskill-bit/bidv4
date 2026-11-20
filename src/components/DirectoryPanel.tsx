@@ -104,12 +104,12 @@ export function DirectoryPanel({tid,value,onSaved,onSelect,locked=false,selected
  };
  const tree=(nodes:NumberedNode[],volume:string,docIndex:number,depth=0):React.ReactNode=>nodes.map(({node:n,prefix,children},i)=>{
   const branchKey=volume+':'+prefix+':'+n.目录名称;
-  const id=n._id!,address=draft?node(draft,id):null,status=statuses?.find(s=>s.volume===volume&&s.title===identity(n))?.status;
+  const id=n._id!,address=draft?node(draft,id):null,section=statuses?.find(s=>s.volume===volume&&s.title===identity(n)),status=section?.status;
   const fixed=isFrontPage(n),automatic=fixed&&n.交付形态==='目录容器';
   return <div className="directory-node" key={n._id??depth+':'+i+':'+n.目录名称}>
    <div className="directory-line">{children.length?<button className="directory-toggle" aria-label={(collapsed.has(branchKey)?'展开':'收起')+n.目录名称} aria-expanded={!collapsed.has(branchKey)} onClick={()=>setCollapsed(current=>{const next=new Set(current);next.has(branchKey)?next.delete(branchKey):next.add(branchKey);return next})}>{collapsed.has(branchKey)?'›':'⌄'}</button>:null}<span className="directory-number">{prefix}</span><button className="directory-title" disabled={automatic} data-active={selected?.volume===volume&&selected?.title===identity(n)} onClick={()=>{if(!children.length||status)onSelect(volume,identity(n))}}>{displayText(n.目录名称)}</button>
     {fixed?<span className="directory-kind">{n.目录名称==='封面'?'第 1 页':'第 2 页起'}</span>:n.交付形态?<span className="directory-kind">{n.交付形态}</span>:null}
-    {(!children.length||status)&&statuses?<span className="directory-file-state" data-state={status}>{automatic?'合册生成':status?stateLabels[status]:''}</span>:null}
+    {(!children.length||status)&&statuses?<span className="directory-file-state" data-state={section?.pending_items?.length?'draft':status} title={section?.pending_items?.map(item=>item.message).join('\n')}>{automatic?'合册生成':section?.pending_items?.length?`待定位 ${section.pending_items.length} 项`:status?stateLabels[status]:''}</span>:null}
     {draft&&!fixed?<div className="directory-row-actions">
      <button className="directory-icon" aria-label={'编辑标题：'+n.目录名称} title="编辑标题" disabled={disabled} onClick={()=>openAction('rename',docIndex,id)}>✎</button>
      <button className="directory-icon" aria-label={'删除章节：'+n.目录名称} title="删除该章及其子级" disabled={disabled} onClick={()=>setRemove(id)}>×</button>

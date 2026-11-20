@@ -45,7 +45,7 @@ def documents(tid, mode):
 
 
 def selected_documents(tid, session):
-    record=active(tid,session,kinds=('discover','analyse','review','outline'))
+    record=active(tid,session,kinds=('discover','analyse','review','outline','guide','promises','body','build','revise'))
     mode='review' if record['kind']=='review' else 'analysis'
     return [dict(doc,source=i) for i,doc in enumerate(documents(tid,mode),1)]
 
@@ -120,13 +120,15 @@ def bind_line_reference(tid, mode, reference, action_id):
     doc = {**docs[ordinal - 1], 'ordinal': ordinal}
     text, _ = _text(doc)
     lines = split_source_lines(text)
+    if mode == 'analysis' and start <= end and start <= len(lines):
+        end = min(end, len(lines))
     if start > end or end > len(lines):
         raise BusinessError(422, f'依据 {reference} 的行号超出解析文本范围（共 {len(lines)} 行）')
     selection = '\n'.join(lines[start - 1:end])
     from ..document import TABLE_BOUNDARY
     # Use the actual Markdown parse so separator-looking text in code remains content.
     structure, fenced = _source_structure_lines(text)
-    if all(not lines[i-1].strip() or i not in fenced and (i in structure or lines[i-1].strip() == TABLE_BOUNDARY) for i in range(start,end+1)):
+    if mode != 'analysis' and all(not lines[i-1].strip() or i not in fenced and (i in structure or lines[i-1].strip() == TABLE_BOUNDARY) for i in range(start,end+1)):
         raise StructuralEvidenceError(422, f'依据 {reference} 是空行或表格分隔标记，请回读实际条款行号')
     return register(tid, mode, doc, start, end, [[0, len(selection)]], action_id)['id']
 
@@ -227,6 +229,9 @@ def bound_document(tid,path,content):
 
 def rebind_edit(tid,path,before,after):
     value=bound_document(tid,path,before)
+    if value['mode'] == 'analysis':
+        from .analysis_markdown import bind
+        return bind(tid, after, value.get('action_id'))[1]
     old=citation_cells(before);new=citation_cells(after)
     if [(c,t) for _,c,t in old]!=[(c,t) for _,c,t in new]:
         raise BusinessError(422,'引用结构已改变，不能安全关联原文；请保留依据单元格并重新编辑业务内容')

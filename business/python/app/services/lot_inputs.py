@@ -19,6 +19,19 @@ def _path(tid):
     return artifact_store.meta_dir(tid) / 'lot-inputs.json'
 
 
+def section_dependencies(tid):
+    """Use registered section relationships; never infer them from similar titles."""
+    if not lots.metadata(tid) or not _path(tid).is_file():
+        return {}
+    result = {}
+    for field in json.loads(_path(tid).read_text()).get('fields', []):
+        if field['origin'] == 'derived':
+            for target in field['sections']:
+                result.setdefault(target, []).extend(path for path in field.get('depends_on', [])
+                                                     if path.startswith('body/') and path != target)
+    return {path: sorted(set(dependencies)) for path, dependencies in result.items()}
+
+
 def _basis(tid):
     lot, _ = lot_analysis.scope(tid)
     guide = artifact_store.work_dir(tid) / 'body/写作指引.md'
@@ -85,11 +98,12 @@ def context(tid):
     previous_inputs = _previous_inputs(tid, registered) if replan else registered.get('previous_inputs', {})
     if replan:
         registered = {}
-    return {'package': lot['label'], 'basis': basis, 'sections': result, 'slots': list(slots.values()), 'slot_groups': groups,
+    from .outline_reconciliation import project_requirements
+    return {**project_requirements(tid), 'package': lot['label'], 'basis': basis, 'sections': result, 'slots': list(slots.values()), 'slot_groups': groups,
             'replan': replan, 'previous_inputs': previous_inputs,
             'registered': {'fields': registered.get('fields', []), 'section_decisions': registered.get('decisions', {})},
             'bidder': bidder.status(tid).get('snapshot'),
-            'instructions': '依据变化时按当前basis重新登记；previous_inputs保留此前用户值供核对，同一事项沿用id和label，旧值仍需用户确认，不能自动当作当前事实。plan_lot_inputs.basis必须逐字复制本结果的64位basis版本值，不能填写说明文字。按实际章节逐批追加登记，section_decisions填写本批实际path的取舍。只追加registered中尚未登记的事项。最终必须覆盖sections中每个path（含无slot的封面等章节）及所有slot且恰好一次；未完整时工具返回remaining_sections/remaining_slots，必须继续原生plan_lot_inputs，不能只用文字声明下一步。所有slot恰好分配一次，可按同一事实/生成规则合并多个slot。若同一章节所有空位确实共用一条生成规则，可在slot_ids中直接引用slot_groups的group id，程序展开完整覆盖；不能同时引用该组和其成员。同一章节有多种事实仍分别关联实际slot。input等待用户；bidder/source须有真实来源；format用于纯排版空白及不处理的报价空位；报价字段由程序记为明确待补，不提问、不阻断制作，仅在原文加Word批注。derived用于由本清单事实或实际成稿生成的序号、定位、响应说明等，必须填写rule和depends_on（真实事实id或body路径），不记录为已确认事实。条件性填写在rule写明条件并依赖相应用户事实；不能把缺失资质证明、人员或履约承诺作为derived跳过；报价不登记为待答事实。正文承诺缺值也登记input。不预设业务字段；不要让用户填写页码或其他成稿才能确定的内容。'}
+            'instructions': '按当前basis及实际sections/slots逐批登记，最终完整覆盖且不重复；同id机器项可定向更正，已有真实用户值保留。先读取主体和匹配资料；公司事实用asset，填实际asset_id和value；人员匹配成功也填comment提醒核对投入，未匹配用deferred留空批注。原文明示服务承诺和偏离用response填写默认承诺/无偏离、全部响应及evidence/comment；未知承诺参数用deferred，不提问、不因required待补阻断。默认响应不代表已证明的企业能力。报价原位留空仅批注。bidder/source为真实已有值，derived只处理有来源的生成规则；input仅留给授权范围外具体决策。模板外的正文义务也登记；section_decisions覆盖全部body路径。工具生成现有承诺文件和Word批注待办，正文写手须实际落批注。previous_inputs中的真实用户值保持，不重复问卷；未完成的章节/空位继续追加登记。'}
 
 
 def _clean(value):
@@ -115,7 +129,7 @@ def _previous_inputs(tid, receipt):
     values = _values(tid)
     for field in receipt.get('fields', []):
         value = values.get(field['id'])
-        if field['origin'] == 'input' and value and value['status'] in ('已确认', '明确待补'):
+        if field['origin'] == 'input' and value and value['status'] in ('已确认', '默认响应', '明确待补'):
             retained[field['id']] = {'label': field['label'], **value}
     return retained
 
@@ -136,9 +150,9 @@ def user_content(tid, content, base_hash):
         raise ValueError('本包事实ID必须完整且唯一，请保留清单行，只编辑值、状态和来源')
     for f in receipt['fields']:
         value = values[f['id']]
-        allowed = ('生成规则',) if f['origin'] == 'derived' else ('已确认', '明确待补')
-        if value['status'] not in allowed or not value['value'].strip() or (f['required'] and f['origin'] != 'derived' and value['status'] != '已确认'):
-            raise ValueError('请填写实际值并标为已确认；非必需事项可明确待补，必需事项不能留空')
+        allowed = ('生成规则',) if f['origin'] == 'derived' else ('已确认', '默认响应', '明确待补')
+        if value['status'] not in allowed or (value['status'] != '明确待补' and not value['value'].strip()):
+            raise ValueError('填写实际值或保留默认响应；尚缺内容可留空标为明确待补，并在对应Word位置批注')
     return receipt
 
 
@@ -183,6 +197,12 @@ def _save_doc(tid, receipt, values):
     for field in receipt['fields']:
         value = values[field['id']]
         text.append('| ' + ' | '.join(_cell(x) for x in (field['id'], field['label'], value['status'], value['value'], value['source'])) + ' |')
+    comments = [field for field in receipt['fields'] if field.get('comment')]
+    if comments:
+        text += ['', '## Word批注待办', '', '以下是正文写手须实际添加的Word批注，尚不代表已完成：', '']
+        for field in comments:
+            for section in field['sections']:
+                text.append('- ' + _clean(section) + '｜' + _clean(field['label']) + '：' + _clean(field['comment']))
     unused = {key: value for key, value in receipt.get('previous_inputs', {}).items()
               if not any(field['id'] == key and field['label'] == value['label'] for field in receipt['fields'])}
     if unused:
@@ -209,14 +229,16 @@ def plan(tid, basis, fields, section_decisions):
         path = artifact_store.work_dir(tid) / 'body/关键事实与承诺.md'
         if previous['document_hash'] != page_flow.file_hash(path):
             raise BusinessError(409, '输入清单已被修改，请先读取当前内容，不能覆盖')
-        if not replan and status(tid).get('complete'):
-            raise BusinessError(409, '已完成本包输入登记，请复用并通过原生问答确认，不能重建覆盖')
-        if not replan and any(k in previous['decisions'] and v != previous['decisions'][k] for k,v in section_decisions.items()):
-            raise BusinessError(409, '已有章节取舍须保留，请只追加未登记章节')
     available = {s['id']: s for s in current['slots']}
     groups = {g['id']: g['slot_ids'] for g in current['slot_groups']}
     fields = [{**f, 'slot_ids': [sid for key in f['slot_ids'] for sid in groups.get(key, [key])]} for f in fields]
     old_fields = previous['fields'] if previous and not replan else []
+    updating = {field['id'] for field in fields}
+    retained_values = _values(tid) if previous else {}
+    protected = {field['id'] for field in old_fields if field['origin'] == 'input'
+                 and retained_values.get(field['id'], {}).get('status') in ('已确认', '默认响应', '明确待补')}
+    fields = [field for field in fields if field['id'] not in protected]
+    old_fields = [field for field in old_fields if field['id'] not in updating or field['id'] in protected]
     previous_inputs = _previous_inputs(tid, previous) if replan else previous.get('previous_inputs', {}) if previous else {}
     fields = [{**field, 'origin': 'input'} if field['id'] in previous_inputs
               and previous_inputs[field['id']]['label'] == field['label'] else field for field in fields]
@@ -236,6 +258,7 @@ def plan(tid, basis, fields, section_decisions):
     values, meta = _values(tid) if previous and not replan else {}, list(old_fields)
     data = lot_analysis.sources(tid)
     for field in fields:
+        field.setdefault('comment', '')
         if not field['sections'] or not set(field['sections']) <= section_paths:
             raise BusinessError(422, '输入项必须关联当前真实章节')
         if any(available[s]['section'] not in field['sections'] for s in field['slot_ids']):
@@ -248,9 +271,25 @@ def plan(tid, basis, fields, section_decisions):
             dependencies = field.get('depends_on', [])
             if not field['slot_ids'] or not field.get('rule', '').strip() or not dependencies:
                 raise BusinessError(422, '生成规则须关联真实模板空位、说明rule并声明depends_on；不能代替缺失用户事实')
-            if any(d not in section_paths and (d not in origins or origins[d] in ('derived', 'format')) for d in dependencies):
-                raise BusinessError(422, '生成规则只依赖实际成稿body路径或本清单input/bidder/source事实，不能循环或引用不存在的输入')
+            if any(d not in section_paths and (d not in origins or origins[d] in ('derived', 'format', 'deferred')) for d in dependencies):
+                raise BusinessError(422, '生成规则只能依赖实际成稿或有来源的事实，不能循环或引用待补内容')
             value, source = field['rule'], '生成依赖：' + '、'.join(dependencies)
+        elif origin == 'asset':
+            from .. import db
+            item = db.kb_get_item(field.get('asset_id', ''))
+            if not item or item['company_id'] != bidder.require_confirmed(tid)['company_id']:
+                raise BusinessError(422, '匹配资料须属于当前已确认投标主体')
+            value, source = field.get('value', ''), item['id'] + '｜' + item['title']
+        elif origin == 'response':
+            value = field.get('value', '')
+            source = '招标要求及用户授权的默认响应策略'
+            if field.get('evidence'):
+                _, cited = lot_analysis.select(tid, field['evidence'], data)
+                source += '｜' + cited
+            field['comment'] = field.get('comment') or '本项按招标要求默认承诺／无偏离并全部响应，请核对实际履约安排和偏离情况。'
+        elif origin == 'deferred':
+            value, source = '', '待补，仅Word批注，不单独询问'
+            field['comment'] = field.get('comment') or ('本项尚未取得可采用内容，请补充核对：' + field['label'])
         elif origin == 'format':
             if not field['slot_ids'] or any(available[s]['label'] for s in field['slot_ids']):
                 raise BusinessError(422, '带实际字段标签的空位不能作为纯排版跳过')
@@ -276,9 +315,13 @@ def plan(tid, basis, fields, section_decisions):
         if origin == 'input':
             retained = previous_inputs.get(field['id'])
             if retained and retained['label'] == field['label']:
-                value, source = retained['value'], '此前用户值，依据变化后待核对'
-        values[field['id']] = {'status': '明确待补' if pricing else '待确认' if origin == 'input' else '生成规则' if origin == 'derived' else '已确认', 'value': value, 'source': source}
-        meta.append({k: field[k] for k in ('id', 'label', 'sections', 'slot_ids', 'required', 'origin')})
+                value, source = retained['value'], retained['source']
+        retained = previous_inputs.get(field['id'])
+        state = ('明确待补' if pricing or origin == 'deferred' else '默认响应' if origin == 'response'
+                 else retained['status'] if origin == 'input' and retained and retained['label'] == field['label']
+                 else '待确认' if origin == 'input' else '生成规则' if origin == 'derived' else '已确认')
+        values[field['id']] = {'status': state, 'value': value, 'source': source}
+        meta.append({k: field[k] for k in ('id', 'label', 'sections', 'slot_ids', 'required', 'origin', 'comment')})
     with artifact_store.write_lock():
         current_receipt = json.loads(_path(tid).read_text()) if _path(tid).is_file() else None
         if current_receipt != previous:
@@ -313,8 +356,8 @@ def status(tid):
         return {'ok': False, 'complete': False, 'pending': [], 'remaining_sections': remaining_sections,
                 'remaining_slots': remaining_slots, 'slot_groups': current['slot_groups'],
                 'error': '输入计划尚未完整，请继续plan_lot_inputs只追加剩余章节/slot；全部登记后才开放原生提问，不能写正文'}
-    pending = [f for f in receipt['fields'] if not _pricing_input(f, current) and
-               (values[f['id']]['status'] == '待确认' or (f['required'] and values[f['id']]['status'] == '明确待补'))]
+    pending = [f for f in receipt['fields'] if f['origin'] == 'input' and not _pricing_input(f, current)
+               and values[f['id']]['status'] == '待确认']
     return {'ok': not pending, 'complete': True,
             'pending': [{'id': f['id'], 'question': f['label'], 'required': f['required'],
                          'previous_value': values[f['id']]['value']} for f in pending],

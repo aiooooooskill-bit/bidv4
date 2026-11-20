@@ -65,14 +65,6 @@ def asset_period(item):
     return str(period.get('value') or '') if isinstance(period, dict) else str(period or '')
 
 
-def asset_years(item):
-    period = asset_period(item)
-    # 人工明确清空年度表示未知，不回用旧机器建议或文件名覆盖它。
-    values = set(re.findall(r'(?<!\d)(?:19|20)\d{2}(?!\d)', item['file_name'] if period is None else period))
-    # 多年度区间/比较年度不能证明一份独立年度报告。
-    return values if len(values) == 1 else set()
-
-
 def source_name(value):
     if not value.startswith('sources/') or Path(value[8:]).name != value[8:] or '\\' in value:
         raise ValueError('招标/项目来源须写 sources/ 下的实际原文件名，不带其他目录')
@@ -80,225 +72,18 @@ def source_name(value):
 
 
 def template_range(tid, name, scope, basis):
-    """核对实际格式区段首尾；无独立标题时使用已绑定出处和Word块边界。"""
-    ranges = materials_lib.parse_ranges(scope)
-    if len(ranges) != 1:
-        raise ValueError('每个格式区段单列一行，不能合并多个不连续格式')
-    if Path(name).suffix.lower() != '.docx':
-        raise ValueError('非 DOCX 格式件需要独立完整原件；不能自行重写')
-    parsed = artifact_store.work_dir(tid) / 'parse' / name / (name + '.md')
+    ranges=materials_lib.parse_ranges(scope)
+    if len(ranges)!=1:
+        raise ValueError('原件插入需要一个可读取的行范围')
+    lo,hi=ranges[0]
+    parsed=artifact_store.work_dir(tid)/'parse'/name/(name+'.md')
     if not parsed.is_file():
-        raise ValueError('格式原件尚未解析，无法核对完整范围')
-    from ..parse import outline_with_lines
-    from ..tools.validate_analysis import citation_ranges
-    lo, hi = ranges[0]
-    known = [path.name for path in artifact_store.sources_dir(tid).iterdir() if path.is_file()]
-    cited = [(start, end) for file, start, end in citation_ranges(basis, known, {'file': None})
-             if file == name and start <= hi and end >= lo]
-    if cited and lo > min(start for start, _ in cited):
-        raise ValueError('格式采用范围遗漏了目录依据中的开头，请回读完整条款及表格')
-    if cited and hi < max(end for _, end in cited):
-        raise ValueError('格式采用范围遗漏了目录依据中的尾部，请回读注释及签章栏')
-    pending, heading_above = list(outline_with_lines(parsed.read_text(encoding='utf-8'))), None
-    while pending:
-        node = pending.pop()
-        if node['start_line'] == lo:
-            if hi != node['end_line']:
-                raise ValueError(f'格式区段须包含完整首尾 L{lo}-L{node["end_line"]}，不能截掉正文、注释或签章栏')
-            return lo, hi
-        if node['start_line'] == lo - 1 and node['end_line'] >= hi:
-            heading_above = node
-        pending.extend(node.get('children') or [])
-    if heading_above:
-        # Starting right below the form heading leaves the heading to the directory title, as submitted bids do.
-        if hi != heading_above['end_line']:
-            raise ValueError(f'格式区段须包含完整尾部至 L{heading_above["end_line"]}，不能截掉正文、注释或签章栏')
-        return lo, hi
-    if not cited:
-        raise ValueError('格式没有独立标题且缺少本文件的直接出处，请先明确完整原件区段，不猜父章节边界')
-    from ..tools.docx_ops import _source_element_lines
-    source = artifact_store.sources_dir(tid) / name
-    overlapping = [(start, end) for _, start, end in _source_element_lines(source) if start <= hi and end >= lo]
-    if not overlapping or any(start < lo or end > hi for start, end in overlapping):
-        raise ValueError('格式范围截断了Word段落或表格，请选完整原件块，不能只取表中几行')
-    return lo, hi
-
-
-def issues(tid, content, *, preflight=True):
-    from . import bidder, build_state, page_flow, delivery_materials
-    from ..tools import body_contract
-    from ..tools.docx_ops import _source_element_lines, complete_word_elements, word_range_indices
-    from docx import Document
-    from docx.opc.exceptions import PackageNotFoundError
-    from lxml.etree import XMLSyntaxError
-    try:
-        rows = parse(content)
-    except ValueError as error:
-        return [str(error)]
-    sections = {s['path']: s for s in build_state.sections(tid)}
-    if not sections:
-        return ['当前没有可对应的正文目录，不能保存写作指引']
-    from .errors import BusinessError
-    try:
-        bidder_state = bidder.require_confirmed(tid)
-        company_id = bidder_state['company_id']
-    except BusinessError as error:
-        return [error.detail]
-    errors, covered, expected, selected, declared_gaps, seen = [], set(), {}, {}, {}, set()
-    annual_files, chapter_selections = {}, set()
-    from . import outline_requirements
-    try:
-        requirements = outline_requirements.placements(outline_requirements.read(tid))
-        ledger = build_state.section_deliverables(tid, sections.values())
-    except ValueError as error:
-        return [str(error)]
-    authoritative = {}
-    for path, section in sections.items():
-        finance = [requirements[key] for key in (*section['requirement_ids'], *section.get('merged_requirement_ids', ()))
-                   if requirements.get(key, {}).get('类型') == '财报']
-        if finance:
-            year = section['accounting_year']
-            if not year or any(year not in outline_requirements.years(row) for row in finance):
-                errors.append(f'{path}：财报节点年度与有效解读不一致，请先核对目录')
-            else:
-                authoritative[path] = {year}
-    for row in rows:
-        path, purpose, material, scope = (row[k] for k in ('章节路径', '用途', '材料', '采用范围'))
-        label = f'写作指引 L{row["line"]}（{path}）'
-        try:
-            if path not in sections:
-                raise ValueError('章节路径不在当前正文目录中，须逐字使用待写清单路径')
-            covered.add(path)
-            if purpose not in PURPOSES:
-                raise ValueError('用途须为：' + '、'.join(sorted(PURPOSES)))
-            identity = ((path, purpose, material, scope) if material != '—' else
-                        (path, purpose, material, scope, row['要求年度'], row['缺口']))
-            if identity in seen:
-                raise ValueError('重复选材行，请删除；同一原件不能重复凑份数')
-            seen.add(identity)
-            required_years = years(row['要求年度'])
-            section = sections[path]
-            if purpose == '原件证明' and path in authoritative and required_years != authoritative[path]:
-                raise ValueError('要求年度与解读及目录不符，须为 ' + '、'.join(sorted(authoritative[path])))
-            expected.setdefault(path, set()).update(required_years)
-            if row['招标依据'] != section['evidence']:
-                raise ValueError('招标依据须逐字使用当前目录节点依据，不能用素材或内部编号替代')
-            if body_contract.is_pricing(section['display_title']) and purpose != '报价批注':
-                raise ValueError('报价章节用途只能为报价批注，保留原文，不填写或提问')
-            if purpose == '资料清单' or section.get('generated_checklist'):
-                if not section.get('generated_checklist') or purpose != '资料清单' or material != '—' or scope != '—' or row['缺口'] != '—':
-                    raise ValueError('资料清单由程序按本册实际并入内容生成，无须选材')
-                continue
-            if material == '—':
-                if purpose not in {'排版', '用户授权撰写'} and row['缺口'] == '—':
-                    raise ValueError('没有材料须点名缺口，不能默认自行生成')
-                if len(required_years) > 1:
-                    raise ValueError('缺少年度报告须逐年单列缺口，不能用一个笼统缺口覆盖多个年度')
-                if row['缺口'] != '—':
-                    declared_gaps.setdefault(path, set()).update(required_years)
-                continue
-            if material.startswith('kb_'):
-                item = db.kb_get_item(material)
-                if not item or item['company_id'] != company_id:
-                    raise ValueError('公司资料 ID 不存在或不属于当前投标主体')
-                if purpose == '原件证明':
-                    for proof in delivery_materials.proof_rules(ledger[path]):
-                        if issue := delivery_materials.mismatch(item, proof, bidder_state):
-                            raise ValueError(f'「{item["title"]}」：{issue}')
-                if purpose not in {'原件证明', '事实填空'}:
-                    raise ValueError('公司资料用途须为原件证明或事实填空；一节可分别列多行')
-                if scope != ('整件' if purpose == '原件证明' else '字段'):
-                    raise ValueError('公司原件范围写整件，事实填空范围写字段')
-                from ..knowledge import store
-                original = store.kb_files_dir() / item['file_name']
-                if not original.is_file():
-                    raise ValueError('已选公司原件不存在，请核对公司资料库')
-                if preflight and purpose == '原件证明' and original.suffix.lower() == '.docx':
-                    src = Document(original)
-                    try:
-                        complete_word_elements(src, range(len(src.element.body)))
-                    except ValueError as error:
-                        raise ValueError(f'{original.name} / 整件：{error}') from error
-                if required_years:
-                    if purpose != '原件证明':
-                        raise ValueError('年度报告须使用原件证明，不以事实摘录代替')
-                    actual = asset_years(item)
-                    if not actual or not actual <= required_years:
-                        raise ValueError('所选报告年度无法与要求年度对应，请核对年度元信息；不能用比较列凑年数')
-                    digest = page_flow.file_hash(original)
-                    if digest in annual_files and annual_files[digest] != actual:
-                        raise ValueError('另一要求年度已使用相同字节的财报原件，请逐年选择独立原件')
-                    annual_files[digest] = actual
-                    selected.setdefault(path, set()).update(actual)
-            elif material.startswith('blk_'):
-                block = db.mt_get_block(material)
-                if not block:
-                    raise ValueError('素材块 ID 不存在')
-                file = db.mt_get_file(block['file_id'])
-                if not file or not (materials_lib.mt_files_dir() / file['file_name']).is_file():
-                    raise ValueError('素材原件不存在')
-                if purpose != '技术整章':
-                    raise ValueError('素材块用途须为技术整章')
-                if Path(file['file_name']).suffix.lower() == '.pdf':
-                    if scope != '整件':
-                        raise ValueError('PDF 素材按整件全页引用，不能摘录后自行撰写')
-                else:
-                    ranges = materials_lib.chapter_ranges(block, scope)
-                    selection = (path, file['id'], tuple(map(tuple, ranges)))
-                    if selection in chapter_selections:
-                        raise ValueError('同一原件完整章重复采用')
-                    chapter_selections.add(selection)
-                    if preflight:
-                        mapping = materials_lib.read_element_map(file['file_name'])
-                        if not mapping:
-                            raise ValueError(f'{file["file_name"]} 缺少 Word 元素定位，请先完成素材解析')
-                        src = Document(materials_lib.mt_files_dir() / file['file_name'])
-                        try:
-                            complete_word_elements(src, word_range_indices(mapping, ranges, len(src.element.body), chapter=True))
-                        except ValueError as error:
-                            raise ValueError(f'{file["file_name"]} / {scope}：{error}') from error
-            elif material.startswith('sources/'):
-                name = source_name(material)
-                source = artifact_store.sources_dir(tid) / name
-                if not source.is_file():
-                    raise ValueError('项目来源原件不存在')
-                if purpose not in {'格式件', '报价批注'}:
-                    raise ValueError('项目来源在本表用于格式件/报价批注，公司证明请选公司资料 ID')
-                if scope != '整件':
-                    interval = template_range(tid, name, scope, row['招标依据'])
-                elif name == page_flow.source_selection(tid)['main']:
-                    raise ValueError('主招标文件中的格式件须选择完整格式区段，不能整份招标文件注入')
-                if preflight and source.suffix.lower() == '.docx':
-                    src = Document(source)
-                    indices = (range(len(src.element.body)) if scope == '整件' else
-                               word_range_indices(_source_element_lines(source), [interval], len(src.element.body), chapter=True))
-                    try:
-                        complete_word_elements(src, indices)
-                    except ValueError as error:
-                        raise ValueError(f'{name} / {scope}：{error}') from error
-            else:
-                raise ValueError('材料只能填写一个原始 kb_ / blk_ ID、sources/原文件名或“—”；多项材料分行')
-        except (ValueError, StopIteration, OSError, BadZipFile, PackageNotFoundError, XMLSyntaxError) as error:
-            errors.append(f'{label} [{purpose}／材料／采用范围／要求年度]：{error}')
-    selected_forms = {(row['章节路径'], row['材料'], row['采用范围']) for row in rows
-                      if row['用途'] in ('格式件', '报价批注')}
-    for path, entries in ledger.items():
-        for key, item in entries.items():
-            for name, start, end in item['template']:
-                scope = f'L{start}-L{end}'
-                if (path, 'sources/' + name, scope) not in selected_forms:
-                    errors.append(f'{key}「{item["title"]}」：{path} 须采用台账绑定的完整原表样 {name} {scope}')
-    for path in sorted(sections.keys() - covered):
-        errors.append(f'写作指引缺少章节：{path}')
-    source_rows = {row['章节路径'] for row in rows if row['用途'] in ('格式件', '原件证明', '报价批注', '资料清单')}
-    for path in sorted(covered - source_rows):
-        if sections[path]['delivery'] == '模板或附件填充':
-            errors.append(f'{path}：模板或附件须登记格式件、原件证明或报价批注；缺原件时明确具体缺口')
-    for path, required in (expected | authoritative).items():
-        missing = required - selected.get(path, set()) - declared_gaps.get(path, set())
-        if missing:
-            errors.append(f'{path} 缺少独立年度报告：' + '、'.join(sorted(missing)) + '；逐年选原件或明确年度缺口')
-    return errors
+        raise ValueError('原件尚未解析，引用待定位')
+    from ..source_lines import split_source_lines
+    text=split_source_lines(parsed.read_text())
+    if not text[max(0,lo-1):hi]:
+        raise ValueError('引用范围读不到原文，待定位')
+    return max(1,lo),min(hi,len(text))
 
 
 def publication_requirements(tid):
@@ -315,7 +100,12 @@ def publication_gaps(mandatory, rows, section):
 
 
 def asset_ids(tid, path):
-    rows = read(tid) if path in ('guide', 'promises') else for_section(tid, path)
+    if path == 'promises':
+        file = artifact_store.work_dir(tid) / 'body/关键事实与承诺.md'
+        # The commitment writer cites adopted company originals, including facts
+        # absent from the guide. Search candidates do not belong in this document.
+        return set(re.findall(r'\bkb_[0-9a-f]{12}\b', file.read_text())) if file.is_file() else set()
+    rows = read(tid) if path == 'guide' else for_section(tid, path)
     return {r['材料'] for r in rows if r['材料'].startswith('kb_')}
 
 
@@ -336,14 +126,67 @@ def material_basis(rows):
     return result
 
 
+def promise_material_basis(tid):
+    """Version only the writing blocks actually cited as adopted commitment facts."""
+    path = artifact_store.work_dir(tid) / 'body/关键事实与承诺.md'
+    keys = set(re.findall(r'\bblk_[0-9a-f]{12}\b', path.read_text())) if path.is_file() else set()
+    return material_basis([{'材料': key} for key in keys])
+
+
+def preparation_context(tid, path):
+    """Project only the explicitly addressed preparation, never another chapter's decisions."""
+    from ..markdown import headings
+    file = artifact_store.work_dir(tid) / 'body/关键事实与承诺.md'
+    if not file.is_file():
+        return '本节准备尚未生成；不能据此推断没有资料或没有原文要求。'
+    content = file.read_text()
+    titles = headings(content)
+    lines = content.splitlines()
+    # Both are project-relative paths to the same actual file; no title similarity match.
+    relative = path.removeprefix('body/')
+    address = re.compile(r'(?<![\w/])(?:work/)?(?:body/)?' + re.escape(relative) + r'(?![\w/])')
+    selected, common = [], []
+    for i, heading in enumerate(titles):
+        end = next((h.line - 1 for h in titles[i + 1:] if h.level <= heading.level), len(lines))
+        fragment = '\n'.join(lines[heading.line - 1:end])
+        if address.search(heading.title):
+            selected.append(fragment)
+        elif heading.level == 2 and heading.title in ('项目与主体事实', '页面原生答复'):
+            common.append(fragment)
+    from . import lots, lot_inputs
+    if lots.metadata(tid):
+        receipt = json.loads(lot_inputs._path(tid).read_text())
+        values = lot_inputs._values(tid)
+        selected += [json.dumps({**field, 'current_value': values[field['id']]}, ensure_ascii=False)
+                     for field in receipt['fields'] if path in field['sections']]
+    return '\n\n'.join([*common, *selected]) if selected else '\n\n'.join([*common, '本节未定位到逐章准备条目。主线程应定向补齐，不能把未定位当作缺料；实际准备文件为work/body/关键事实与承诺.md。'])
+
+
 def context(tid, path):
     """只展开本节选材；公司事实由人工核对精读工具提供，不能把摘要当事实。"""
     from .build_state import section_deliverables
     entries = section_deliverables(tid).get(path, {})
-    result = [f'本节原文交付项 {key}「{item["title"]}」：' +
+    from .outline_reconciliation import source_context
+    from .lot_analysis import sources
+    result = [f'{"上级共同要求（只响应本节相关内容）" if item.get("inherited") else "本节原文交付项"} {key}「{item["title"]}」：' +
               '；'.join(f'{name}（L{start}-L{end}）' for name, start, end in item['evidence'])
               for key, item in entries.items()]
+    for key, item in source_context(entries, sources(tid)).items():
+        if item.get('note'):
+            result.append(f'{key} 适用条件及说明：{item["note"]}')
+        for excerpt in item['requirement_sources']:
+            result.append(f'{key} 完整依据：{excerpt["source"]}\n{excerpt["text"]}')
+        if item.get('template'):
+            result.append(f'{key} 原表样「{item.get("template_title", "")}」：' +
+                          '；'.join(f'{name}（L{lo}-L{hi}）' for name, lo, hi in item['template']) +
+                          '。采用此完整原格式，注入前回读；不得以要求摘录或公司素材替代表样。')
+        if item.get('pending_references'):
+            result.append(f'{key} 引用待定位：' + '；'.join(item['pending_references']))
     result.append('本节写作指引（逐项完成，各项缺口写清 Word 批注，不要求照抄句子）：')
+    from . import source_insertions
+    for item in source_insertions.items(tid, path):
+        result.append(f'原件插入项 item_id={item["id"]}；来源={item["source"]}；计划范围={item["scope"]}。'
+                      '调用docx_source_inject只传dest和item_id；范围有误先交主线程修正台账，不能在调用时覆盖。其他材料成功不会清除此项待办。')
     for row in for_section(tid, path):
         result.append('；'.join(f'{key}：{row[key]}' for key in COLUMNS[1:]))
         material = row['材料']
@@ -369,7 +212,7 @@ def context(tid, path):
 
 def adoption_issues(tid, path, doc, actual_path):
     """从计划查实际采用，不从已注入项目反推“全部完成”。"""
-    from . import bidder, build_state, delivery_materials, page_flow
+    from . import build_state, page_flow
     from ..knowledge import store
     from ..parse import pdfium_kit
     from ..tools.docx_ops import original_usage, material_receipts, content_receipt, receipt_issues, section_comments_labeled
@@ -379,18 +222,13 @@ def adoption_issues(tid, path, doc, actual_path):
     dependencies = build_state.read(tid).get('asset_dependencies', {}).get(path, {}).get('assets', {})
     errors, receipts = [], {}
     planned_proofs = {row['材料'] for row in rows if row['用途'] == '原件证明'}
-    proofs = delivery_materials.proof_rules(build_state.section_deliverables(tid).get(path, {}))
-    if proofs and (planned_proofs - {'—'} or any(key.startswith('kb_') for key in originals)):
-        for proof in proofs:
-            issues, _ = delivery_materials.embedded_evidence(bidder.status(tid), proof, doc, actual_path)
-            errors.extend(issues)
-    elif proofs and content_receipt(doc, list(doc.element.body), path=actual_path)['images']:
-        errors.append('本节含未经选材台账核准的图片，请按证据条件重做')
     for key in originals:
         if key.startswith('kb_') and key not in planned_proofs:
             item = db.kb_get_item(key)
             errors.append('正文仍含未选用的公司原件，请按更正后的选材重做本节：' + (item['title'] if item else key))
-    for row in rows:
+    from . import source_insertions
+    source_items = {item['row']: item for item in source_insertions.items(tid, path) if not item['extra']}
+    for index, row in enumerate(rows):
         material, purpose, scope = (row[k] for k in ('材料', '用途', '采用范围'))
         if row['缺口'] != '—' and not comments.strip():
             errors.append('本节缺口尚未添加 Word 批注：' + row['缺口'])
@@ -429,7 +267,10 @@ def adoption_issues(tid, path, doc, actual_path):
         else:
             name = source_name(material)
             key, source = 'source:' + name + ':' + scope, artifact_store.sources_dir(tid) / name
-        receipt = originals.get(key)
+        if index in source_items:
+            receipt = next((receipt for receipt in originals.values() if receipt.get('item_id') == source_items[index]['id']), None)
+        else:
+            receipt = originals.get(key)
         if not receipt:
             errors.append('计划的完整原件/格式区段尚未插入：' + key)
             continue

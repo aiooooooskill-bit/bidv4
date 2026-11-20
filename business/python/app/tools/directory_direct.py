@@ -88,34 +88,23 @@ def parse_direct_documents(markdown):
     return documents
 
 
+
 def attach_direct_evidence(docs, source_names, work):
-    """Validate source names and parsed line ranges; do not judge semantic relevance."""
-    lines = {}
+    from ..services.outline_reconciliation import source_ranges
+    data={}
     for name in source_names:
-        path = Path(work) / 'parse' / name / (name + '.md')
+        path=Path(work)/'parse'/name/(name+'.md')
         if path.is_file():
-            lines[name] = len(split_source_lines(path.read_bytes().decode('utf-8')))
-    issues = []
+            data[name]={'lines':split_source_lines(path.read_text())}
     for doc in docs:
         for node in _walk(doc['directory']):
-            raw = node.get('依据', '').strip()
-            if raw in ('', '无', '—', '-'):
-                if node.get('交付形态') == '模板或附件填充' and node.get('目录名称') != '目录':
-                    issues.append(f"{node['目录名称']}：模板或附件须提供可定位的真实来源")
-                node['依据'] = ''
-                continue
-            try:
-                refs = citation_ranges(raw, source_names, {'file': None})
-            except ValueError as error:
-                issues.append(f"{doc['name']} / {node['目录名称']}：{error}；当前依据={raw}")
-                continue
-            if not refs:
-                issues.append(f"{node['目录名称']}：依据须包含实际来源文件和行号；当前依据={raw}")
-            for name, start, end in refs:
-                if name not in lines or start < 1 or end > lines[name]:
-                    issues.append(f"{node['目录名称']}：依据文件或行号无效：{name} L{start}-L{end}")
-    if issues:
-        raise ValueError('；'.join(issues) + '。请逐项使用当前真实来源文件名：' + '、'.join(source_names))
+            raw=node.get('依据','')
+            located=source_ranges(raw,source_names,data)
+            if not located:
+                node['引用待定位']=raw or '未提供引用'
+                overview = node.get('节点概述', '')
+                if '引用待定位' not in overview:
+                    node['节点概述'] = '；'.join(filter(None, (overview, '引用待定位')))
     return docs
 
 

@@ -1,4 +1,4 @@
-import {deliveryReady} from '../../shared/delivery-status.js';
+import {generationReady} from '../../shared/delivery-status.js';
 import {mkdir,readFile,writeFile,rename} from 'node:fs/promises';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -12,14 +12,14 @@ export class Workflows{
  constructor(runtime){this.runtime=runtime;this.jobs=new Map();this.records=new Map();this.starts=new Map();this.resumptions=new Map()}
  active(tid){return this.jobs.has(tid)}
  validateInputs(state,analysisOnly=false){if(!state.source_selection.main)throw new BusinessError(409,'请先选择或上传本项目的招标主文件');if(!analysisOnly&&!state.bidder?.confirmed)throw new BusinessError(409,'请先确认本项目投标主体、签字代表和签署日期');if(!analysisOnly&&state.bidder?.stale)throw new BusinessError(409,'主体资料已变化，请重新核对制作信息')}
- async plan(tid){const state=await this.runtime.state(tid),steps=[];if(!state.lot&&state.lot_selection){const plans=await Promise.all(state.lot_selection.task_ids.map(id=>this.plan(id)));return {steps:stages.map(kind=>({kind,reusable:plans.every(plan=>plan.steps.find(step=>step.kind===kind)?.reusable)})),input_versions:state.input_versions};}for(const kind of stages){let reusable=false;if(['analyse','outline'].includes(kind)){try{await this.runtime.requireCurrent(tid,kind,state);reusable=true}catch(e){if(e.status!==409)throw e}}else reusable=kind==='build'?deliveryReady(state):state.review.status==='reviewed';steps.push({kind,reusable})}return {steps,input_versions:state.input_versions}}
+ async plan(tid){const state=await this.runtime.state(tid),steps=[];if(!state.lot&&state.lot_selection){const plans=await Promise.all(state.lot_selection.task_ids.map(id=>this.plan(id)));return {steps:stages.map(kind=>({kind,reusable:plans.every(plan=>plan.steps.find(step=>step.kind===kind)?.reusable)})),input_versions:state.input_versions};}for(const kind of stages){let reusable=false;if(['analyse','outline'].includes(kind)){try{await this.runtime.requireCurrent(tid,kind,state);reusable=true}catch(e){if(e.status!==409)throw e}}else reusable=kind==='build'?generationReady(state):state.review.status==='reviewed';steps.push({kind,reusable})}return {steps,input_versions:state.input_versions}}
  async snapshot(tid){const record=await read(tid);if(record?.state==='needs_input'&&record.current_lot_id){const child=await read(record.current_lot_id);if(['failed','stopped'].includes(child?.state))return {...record,state:child.state,error:child.error??'当前包流程已停止'};}if(record?.state==='running'&&!this.active(tid))return {...record,state:'interrupted',error:'自动流程已中断，已有成果保留，可继续流程。'};return record}
  start(tid,options={}){if(!options.input_versions||typeof options.input_versions!=='object'||Array.isArray(options.input_versions))throw new BusinessError(422,'请先读取并确认自动完成计划');if(this.starts.has(tid))return this.starts.get(tid);const pending=this.startOnce(tid,options).finally(()=>{if(this.starts.get(tid)===pending)this.starts.delete(tid)});this.starts.set(tid,pending);return pending}
  continueAfterAnswer(tid){if(this.starts.has(tid))return this.starts.get(tid);const pending=this.startOnce(tid,{resume:true}).finally(()=>{if(this.starts.get(tid)===pending)this.starts.delete(tid)});this.starts.set(tid,pending);return pending}
  async continueAfterLiveAnswer(tid,agent,actionId){
   await agent.whenIdle();await this.runtime.settling.get(tid);await this.wait(tid);
   const record=await this.snapshot(tid);if(record?.state!=='needs_input'||record.action_id!==actionId)return;
-  const state=await this.runtime.state(tid);if(state.execution?.action_id===actionId&&state.execution.state==='completed')await this.continueAfterAnswer(tid);
+  const state=await this.runtime.state(tid);if((state.execution?.action_id===actionId||state.execution?.repair_of===record.repair_root)&&state.execution.state==='completed')await this.continueAfterAnswer(tid);
  }
  async startOnce(tid,options={}){
   this.runtime.assertOpen();
@@ -39,7 +39,7 @@ export class Workflows{
     const resumed=state.execution?.action_id===record.action_id&&state.execution.state==='failed'&&await this.runtime.resumeAnalysis(tid,record.action_id,state);
     if(!resumed)record.session_id=null;
    }
-   for(let index=0;index<record.index;index++){const stage=stages[index];let valid=true;if(['analyse','outline'].includes(stage)){try{await this.runtime.requireCurrent(tid,stage,state)}catch(e){if(e.status!==409)throw e;valid=false}}if(stage==='build')valid=deliveryReady(state);if(!valid){record.index=index;record.completed=record.completed.slice(0,index);record.session_id=null;break}}
+   for(let index=0;index<record.index;index++){const stage=stages[index];let valid=true;if(['analyse','outline'].includes(stage)){try{await this.runtime.requireCurrent(tid,stage,state)}catch(e){if(e.status!==409)throw e;valid=false}}if(stage==='build')valid=generationReady(state);if(!valid){record.index=index;record.completed=record.completed.slice(0,index);record.session_id=null;break}}
    if(!record.session_id){record.attempt=(record.attempt??0)+1;record.payload=null}
   }else record={id:randomUUID(),state:'running',index:0,completed:[],options:{page_target:options.page_target??null,numbering:options.numbering??'decimal',include_review:options.include_review===true,analysis_only:options.analysis_only===true},parent_workflow_id:options.parent_workflow_id??null,session_id:null,attempt:0};
   record.state='running';delete record.error;await save(tid,record);
@@ -55,7 +55,8 @@ export class Workflows{
   const previousStart=this.starts.get(tid),previousJob=this.jobs.get(tid);
   const pending=Promise.all([settlement,previousStart,previousJob]).then(async([settled])=>{
    const record=await read(tid);
-   if(!record||['completed','stopped'].includes(record.state)||settled&&record.action_id!==settled.action_id)return record;
+   if(!record||['completed','stopped'].includes(record.state)||settled&&record.action_id!==settled.action_id&&settled.repair_of!==record.action_id&&settled.repair_of!==record.repair_root)return record;
+   if(settled?.repair_of){record.repair_root=settled.repair_of;record.action_id=settled.action_id;record.session_id=settled.session_id;await save(tid,record);}
    if(!settled||settled.state!=='completed'){
     record.state=settled?.state==='stopped'?'stopped':settled?.state==='needs_input'?'needs_input':'failed';
     record.error=settled?.error??(record.state==='failed'?'本阶段保存失败，已有成果保留，请查看宿主日志后重新发起。':record.state==='needs_input'?'请填写本次执行的具体问题后继续':undefined);
@@ -85,7 +86,7 @@ export class Workflows{
      // Reuse only currently valid, complete upstream work.
      let reusable=false;
      if(['analyse','outline'].includes(kind)&&!(kind==='analyse'&&record.options.analysis_only)){try{await this.runtime.requireCurrent(tid,kind,state);reusable=true}catch(e){if(e.status!==409)throw e}}
-     if(kind==='build')reusable=deliveryReady(state);
+     if(kind==='build')reusable=generationReady(state);
      if(kind==='review')reusable=state.review.status==='reviewed';
      if(reusable){record.completed.push(kind);record.index++;record.payload=null;continue}
      record.payload??={kind,request_id:record.id+':'+record.index+':'+record.attempt,input_version:state.input_versions[kind],...(kind==='analyse'?{main_file:state.source_selection.main,supplements:state.source_selection.supplements.map(s=>s.file)}:{}),...(kind==='outline'?{page_target:record.options.page_target,numbering:record.options.numbering}:{}),...(kind==='build'?{sections:[]}:{} )};
@@ -96,6 +97,9 @@ export class Workflows{
     const settled=await settlement;
     if(settlement&&!settled)throw new BusinessError(500,'本阶段保存失败，已有成果保留，请查看宿主日志后重新发起。');
     state=await this.runtime.state(tid);
+    if(settled?.repair_of&&(settled.repair_of===record.action_id||settled.repair_of===record.repair_root)){
+     record.repair_root=settled.repair_of;record.action_id=settled.action_id;record.session_id=settled.session_id;await save(tid,record);
+    }
     if(settled?.action_id===record.action_id&&state.execution?.action_id===record.action_id)state={...state,execution:settled};
     if(record.state==='stopped')break;
     if(state.execution?.action_id!==record.action_id)throw new BusinessError(409,'当前执行已变化，自动流程已停止');

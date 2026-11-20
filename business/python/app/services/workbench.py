@@ -273,11 +273,6 @@ async def write_content(body: WorkbenchWrite):
     if target.parent == (root / 'analysis').resolve():
         from .report_markdown import for_task
         submitted = for_task(body.task_id, 'analysis', submitted)
-        from .outline_requirements import check_analysis_table
-        try:
-            check_analysis_table(target.stem, submitted, body.task_id)
-        except ValueError as error:
-            raise BusinessError(422, str(error)) from error
     if target.parent == (root / 'analysis').resolve():
         from ..config import data_dir
         from .page_flow import file_hash

@@ -120,6 +120,17 @@ def _expand_citation_cell(cell: str, known: list[str], table_anchor: dict) -> st
 
 def citation_ranges(cell: str, known: list[str], table_anchor: dict):
     """Use the same segment inheritance and filename exclusions as validation."""
+    known = list(known)
+    from ..services.source_evidence import LINE_REFERENCE_TOKEN
+    direct = list(re.finditer(LINE_REFERENCE_TOKEN, cell))
+    if direct:
+        result = []
+        for match in direct:
+            value = re.fullmatch(r'[dD](\d+)[lL](\d+)(?:\s*(?:[-–—~～]|至|到)\s*(?:[dD](\d+))?[lL]?(\d+))?', match[0])
+            ordinal, lo, other, hi = value.groups()
+            if int(ordinal) <= len(known) and (not other or other == ordinal):
+                result.append((known[int(ordinal)-1], int(lo), int(hi or lo)))
+        return result
     ranges = []
     cell = re.sub(r'https?://[^\s）)\]】>，。；;]+', '', cell)
     for part in _split_top(cell.strip(), '；;', known):
@@ -211,12 +222,6 @@ def validate_analysis_files(adir: Path, known: list[str], src_lines: dict[str, i
         if not content.strip():
             issues.append(f'{path.name} 内容为空')
             continue
-        from ..services.report_markdown import prepare
-        try:
-            if prepare(content, src_lines) != content:
-                issues.append(f'{path.name} 最终MD必须先列全部业务表格，再列文字说明')
-        except BusinessError as error:
-            issues.append(f'{path.name}：{error.detail}')
         for lineno, line in enumerate(content.splitlines(), 1):
             spans = _known_file_spans(line, known)
             # Only bind a range when the source is unambiguous on this line.

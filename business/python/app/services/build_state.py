@@ -16,9 +16,16 @@ def save(tid, value):
 
 
 def guide_reference_issues(tid, content, evidence_hash=None, *, preflight=True):
-    """逐章选材契约的统一校验入口，不把素材范围当成招标文件行号。"""
-    from .writing_plan import issues
-    return issues(tid, content, preflight=preflight)
+    """Check readable rows and ledger identity, never decide business suitability."""
+    from .writing_plan import parse
+    try:
+        rows = parse(content)
+        from . import source_insertions
+        for path in dict.fromkeys(row['章节路径'] for row in rows):
+            source_insertions._plan(tid, path, [row for row in rows if row['章节路径'] == path])
+    except ValueError as error:
+        return [str(error)]
+    return []
 
 
 def sections(tid):
@@ -53,18 +60,33 @@ def sections(tid):
                            'merged_requirement_ids': tuple(dict.fromkeys(key for item in merged for key in item.get('要求编号') or [])),
                            'merged_requirements': merged, 'rewrite_request': str(node.get('重写要求') or '').strip(),
                            'delivery': delivery})
-    from .delivery_materials import generated_checklist
+    from .outline_reconciliation import is_response_checklist
     from .outline_contract import published_ledger
     if result and published_ledger(tid):
         ledger = section_deliverables(tid, result)
         for section in result:
-            section['generated_checklist'] = generated_checklist(ledger[section['path']])
+            section['generated_checklist'] = any(not entry.get('inherited') and is_response_checklist(entry['title']) and not entry['template'] for entry in ledger[section['path']].values())
     return result
+
+
+def word_content_hash(path):
+    """Track document content/format and comments, excluding adoption metadata."""
+    import hashlib
+    from zipfile import ZipFile, BadZipFile
+    try:
+        digest = hashlib.sha256()
+        with ZipFile(path) as package:
+            for name in sorted(package.namelist()):
+                if name.startswith('word/') and name not in ('word/settings.xml',):
+                    digest.update(name.encode())
+                    digest.update(package.read(name))
+        return digest.hexdigest()
+    except (OSError, BadZipFile):
+        return None
 
 
 def section_deliverables(tid, items=None):
     from . import outline_contract, outline_requirements
-    from .delivery_materials import conditions
     from .outline_reconciliation import row_ids
     from ..tools.validate_analysis import citation_ranges
     import re
@@ -81,29 +103,27 @@ def section_deliverables(tid, items=None):
     details = {match[1]: match[2] for match in re.finditer(
         r'^#{2,6}\s+(S[1-9]\d*)\b[^\n]*\n(.*?)(?=^#{1,6}\s|\Z)', evaluation, re.M | re.S)}
 
-    def evidence_text(refs):
-        return '\n'.join('\n'.join(source_data[name]['lines'][lo - 1:hi]) for name, lo, hi in refs)
-
     result = {}
     for section in (items if items is not None else sections(tid)):
         ids = section['requirement_ids']
-        placements = [rows.get(ids[-1], {}) if ids else {}, *(rows.get(key, {}) for key in section.get('merged_requirement_ids', ()))]
+        placements = [rows.get(key, {}) for key in dict.fromkeys((*ids, *section.get('merged_requirement_ids', ())))]
+        direct = {key for placement in [rows.get(ids[-1], {}) if ids else {},
+                                       *(rows.get(key, {}) for key in section.get('merged_requirement_ids', ()))]
+                  for key in row_ids(placement)}
         entries = {}
         for placement in placements:
             for key in row_ids(placement):
                 item = ledger[key]
-                proof = conditions(item['title'], item['title'] + ' ' + item['note'], evidence_text(item['evidence']))
-                entries[key] = {**item, **({'proof': proof} if proof else {})}
+                inherited = key not in direct
+                entries[key] = {**item, 'inherited': inherited}
             if placement.get('类型') == '证明':
                 for key in re.split(outline_requirements.SCORE_SEPARATOR, placement['关联评分']):
                     score = scores.get(key)
                     if not score or score['落实方式'] != '佐证':
                         continue
                     refs = list(citation_ranges(score['依据'], source_data, {'file': None}))
-                    proof = conditions(score['评分项'], details.get(key, '') + ' ' + placement['说明'], evidence_text(refs))
-                    if proof:
-                        entries[key] = {'title': score['评分项'], 'kind': '证明', 'state': '评分',
-                                        'evidence': refs, 'template': [], 'proof': proof}
+                    entries[key] = {'title': score['评分项'], 'kind': '证明', 'state': '评分',
+                                    'evidence': refs, 'template': [], 'note': details.get(key, '') + ' ' + placement['说明']}
         result[section['path']] = entries
     return result
 
@@ -131,17 +151,24 @@ def section_basis(tid, section, *, deliverables=None):
     root = artifact_store.work_dir(tid)
     from . import directory_update
     shared = {'plan': selected, 'deliverables': deliverables, 'materials': writing_plan.material_basis(selected),
-              'promises': directory_update.promises_basis(tid, section['path'])}
+              'material_assessment': read(tid).get('guide_assessments', {}).get(section['path']),
+              'promises': directory_update.promises_basis(tid, section['path']),
+              'promise_materials': writing_plan.promise_material_basis(tid)}
     from .asset_usage import basis as asset_basis
     from .source_usage import basis as reference_basis
     assets = asset_basis(tid,['guide','promises',section['path']])
     selected_assets = {row['材料'] for row in selected if row['材料'].startswith('kb_')}
-    for stage in ('guide', 'promises'):
+    # Shared commitment facts can come from originals not selected by this
+    # chapter's guide. Keep those actual dependencies when deriving its basis.
+    for stage in ('guide',):
         if stage in assets:
             assets[stage] = {kid: value for kid, value in assets[stage].items() if kid in selected_assets}
             if not assets[stage]:
                 assets.pop(stage)
-    return page_flow.digest({'references':reference_basis(tid,['guide','promises',section['path']]), 'assets':assets, 'source_analysis': page_flow.outline_input_version(tid), 'planning': shared, 'bidder':bidder.basis(tid),
+    from .lot_inputs import section_dependencies
+    dependencies = {path: page_flow.file_hash(root / path) if (root / path).is_file() else None
+                    for path in section_dependencies(tid).get(section['path'], [])}
+    return page_flow.digest({**({'dependencies': dependencies} if dependencies else {}), 'references':reference_basis(tid,['guide','promises',section['path']]), 'assets':assets, 'source_analysis': page_flow.outline_input_version(tid), 'planning': shared, 'bidder':bidder.basis(tid),
                              'page_target': content.get('page_target'), 'volume': section['volume'],
                              'scope': doc.get('scope'), 'node': find(doc.get('directory', []))})
 
@@ -177,21 +204,47 @@ def snapshot(tid, versions=None):
                 changes[kind].append('指引依据引用尚未核对')
             if not changes[kind]:
                 changes[kind] = ['当前准备尚未校验并记录']
-    items = []
     current_sections = sections(tid)
     from .outline_contract import published_ledger
     ledger = section_deliverables(tid, current_sections) if current_sections and published_ledger(tid) else {}
+    from . import writing_plan
+    if planning['guide'] == 'ready':
+        by_path = {}
+        for row in writing_plan.read(tid):
+            if row['用途'] in ('原件证明', '技术整章') and row['材料'].startswith(('kb_', 'blk_')):
+                by_path.setdefault(row['章节路径'], set()).add(row['材料'])
+        from .outline_reconciliation import source_context
+        from .lot_analysis import sources
+        source_data = sources(tid) if by_path else {}
+        for path, materials in by_path.items():
+            review = stored.get('guide_assessments', {}).get(path, {})
+            accepted = {item['material'] for item in review.get('assessments', []) if item['conclusion'] in ('适用', '部分适用')}
+            from .guide_plan import material_versions
+            if (not materials <= accepted or materials != {value for value in review.get('materials', []) if value.startswith(('kb_', 'blk_'))}
+                    or review.get('material_versions') != material_versions(materials)
+                    or review.get('requirements_hash') != page_flow.digest(source_context(ledger.get(path, {}), source_data))):
+                planning['guide'] = 'stale'
+                changes.setdefault('guide', []).append(path + '：实际采用材料尚未记录本项目的适用结论与出处，请准备写手精读核实')
+    items = []
+    from . import source_insertions
+    from .lot_inputs import section_dependencies
+    dependencies = section_dependencies(tid)
     for section in current_sections:
         exists = (root / section['path']).is_file()
         basis = stored.get('sections', {}).get(section['path'])
         pending = stored.get('pending_sections', {}).get(section['path'])
         proof = stored.get('section_validations', {}).get(section['path'])
         proof_current = exists and _section_proof_current(root, section['path'], basis, proof)
+        current_basis = section_basis(tid, section, deliverables=ledger[section['path']]) if section['path'] in ledger else None
         status = ('missing' if not exists else 'draft' if pending else 'unverified' if not proof_current
-                  else 'ready' if section['path'] in ledger and basis == section_basis(
-                      tid, section, deliverables=ledger[section['path']]) else 'stale')
+                  else 'ready' if current_basis and basis == current_basis else 'stale')
         validated_actions = proof['action_ids'] if status == 'ready' else []
         items.append({**section, 'status': status, 'validated_action_ids': validated_actions,
+                      'content_hash': page_flow.file_hash(root / section['path']) if exists else None,
+                      'word_hash': word_content_hash(root / section['path']) if exists else None,
+                      'input_basis': current_basis,
+                      'dependency_paths': dependencies.get(section['path'], []),
+                      'pending_items': source_insertions.pending(tid, section['path'], stored),
                       'reselect': bool(stored.get('reselect_sections', {}).get(section['path'])),
                       'obligations': list(ledger.get(section['path'], {})),
                       'modified_at': (root / section['path']).stat().st_mtime_ns / 1_000_000 if exists else None})
@@ -227,6 +280,7 @@ def preparation_stamp(tid, stage, versions=None, stored=None):
     if stage == 'promises':
         guide = root / 'body/写作指引.md'
         inputs['guide'] = page_flow.file_hash(guide) if guide.is_file() else None
+        inputs['promise_materials'] = writing_plan.promise_material_basis(tid)
     versions = page_flow.input_versions(tid, stored=stored) if versions is None else versions
     return {'basis': versions[stage], 'hash': page_flow.file_hash(path) if path.is_file() else None, 'inputs': inputs}
 
@@ -258,7 +312,7 @@ def validate_preparation(tid, stage, content, *, evidence_hash=None):
             raise ValueError('写作指引引用校验未通过：' + '；'.join(issues))
 
 
-def save_planned_guide(tid, session, action, content, *, corrected=None):
+def save_planned_guide(tid, session, action, content, *, corrected=None, assessments=None):
     from . import source_evidence
 
     with artifact_store.write_lock():
@@ -302,6 +356,7 @@ def save_planned_guide(tid, session, action, content, *, corrected=None):
                 if signature([r for r in actual if r['章节路径'] == path]) != signature(expected):
                     return ['增量制作不能修改保留章节的写作安排：' + path]
             value['directory_update']['prepared_guide_hash'] = page_flow.digest(content)
+        value.setdefault('guide_assessments', {}).update(assessments or {})
         _commit_guide(tid, target, content, value, session)
         from .directory_update import rebase_retained
         rebase_retained(tid)
@@ -404,7 +459,14 @@ def _record_write_locked(tid, section, value, session_id=None, replace=False):
         save(tid, value)
         raise
     save(tid, value)
-    value.setdefault('pending_sections', {})[path] = {'basis': section_basis(tid, section), 'hash': page_flow.file_hash(artifact_store.work_dir(tid) / path)}
+    basis = section_basis(tid, section)
+    from .section_revalidation import _admission
+    action_id = _admission(tid, session_id, path, inspecting=True)
+    value.setdefault('sections', {})[path] = basis
+    value.setdefault('section_validations', {})[path] = {
+        'basis': basis, 'hash': page_flow.file_hash(artifact_store.work_dir(tid) / path),
+        'action_ids': [action_id] if action_id else []}
+    value.setdefault('pending_sections', {}).pop(path, None)
     save(tid, value)
 
 
@@ -465,6 +527,7 @@ def volume_review(tid, volume, stored=None):
         rows = writing_plan.read(tid)
         requirements = writing_plan.publication_requirements(tid)
         result, warnings = [], []
+        from . import source_insertions
         for section in sections(tid):
             if section['volume'] != volume:
                 continue
@@ -483,6 +546,7 @@ def volume_review(tid, volume, stored=None):
                   or stored['sections'][path] != section_basis(tid, section)):
                 result.append(f'{title}：正文未按当前依据通过校验')
             warnings.extend(f'{title}：{gap}{GAP_GUIDANCE}' for gap in writing_plan.publication_gaps(requirements, current, section))
+            warnings.extend(f'{title}：{item["message"]}' for item in source_insertions.pending(tid, path, stored))
         return result, warnings
     except (ValueError, OSError) as error:
         return [f'制作依据无法核对：{error}'], []
@@ -512,9 +576,13 @@ def volume_states(tid, stored):
         ready = intact and not blockers and stamp == {**current, 'content_seq': row['content_seq']}
         assembled = bool(ready or (current and not stored.get('returned_materials')
                                    and stored.get('assembled_volumes', {}).get(name) == current))
+        from . import source_insertions
+        pending_items = [dict(item, section=section['path']) for section in sections(tid) if section['volume'] == name
+                         for item in source_insertions.pending(tid, section['path'], stored)]
         result.append({'name': name, 'path': path, 'artifact_id': row['artifact_id'] if row else None,
                        'status': 'missing' if not exists else 'ready' if ready else 'stale',
                        'assembled': assembled,
+                       'pending_items': pending_items,
                        'blockers': blockers, 'warnings': warnings})
     return result
 

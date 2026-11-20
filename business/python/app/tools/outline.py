@@ -10,8 +10,8 @@ from pydantic import BeforeValidator
 
 from .. import runctx
 from ..services.outline_compose import ChapterNote, Material, ObligationPlacement, ScorePlacement, compose
-from ..services.outline_contract import check, register_deliverables
-from ..services.outline_reconciliation import Deliverable
+from ..services.outline_contract import check, register_deliverables, deliverable_changes
+from ..services.outline_reconciliation import Deliverable, SourceNode
 
 
 _spilled = contextvars.ContextVar('outline_spilled_arguments', default=None)
@@ -45,17 +45,21 @@ def _items(model):
     return Annotated[list[model], BeforeValidator(_decode)]
 
 
-def write_source_deliverables(items: _items(Deliverable)) -> dict:
-    """补充原文交付项及其归属。传空数组即可登记已核验的成文文件、必交项和原表样，返回全量 O 编号。"""
+def write_source_deliverables(items: _items(Deliverable), structure: _items(SourceNode)) -> dict:
+    """同一次登记原文明示目录路径structure及完整交付材料items，返回O编号。两个参数都用原生数组；重新登记均须提交完整清单。structure只记原文规定的文件和目录完整路径及依据，按原文顺序；没有明示目录时仅登记实际文件，无明确成文文件可填[]，不从Markdown推断骨架。items展开材料分组，分别登记独立证照、案例、原表样，不把子材料藏在概述。evidence和template均只填行号引用数组；证明要求段不是表样。原文未定位仅提示，不以业务判断拒收。"""
     run = runctx.current_run()
     _spilled.set(None)
-    return {'items': register_deliverables(run.task_id, run.conversation_id, items)}
+    from ..services import lot_analysis, outline_reconciliation
+    rows = register_deliverables(run.task_id, run.conversation_id, items, structure)
+    return {'items': outline_reconciliation.source_context(rows, lot_analysis.sources(run.task_id)),
+            'changes': deliverable_changes(run.task_id),
+            'source_outline': structure}
 
 
 def compose_outline(scores: _items(ScorePlacement) = [], materials: _items(Material) = [],
                     obligations: _items(ObligationPlacement) = [],
                     notes: _items(ChapterNote) = []) -> dict:
-    """程序从格式解读生成原文目录，自动绑定同名同据的台账项及表样。scores 提供评分短标题与业务父章，materials 补业务父章，obligations 为未自动定位的交付项指定完整目录路径，notes 填节点概述。"""
+    """保存目录编排，参数用原生数组。模型决定完整标题、归属与融合；程序保留括号和冒号内容。materials按父项先于子项明确创建全部新增节点；obligations只绑定已创建节点，找不到不自动补章；所有交付项含整册均明确绑定。scores.under与materials.under均填从册名起的完整路径数组。source_path仅用于模型明确的移动/融合，同源或近似标题不自动合并。无骨架时在“响应文件”下创建节点。unplaced是关联待处理，不是缺材料。"""
     spilled, run = _spilled.get() or {}, runctx.current_run()
     _spilled.set(None)
     return compose(run.task_id, run.conversation_id, scores or spilled.get('scores', []),

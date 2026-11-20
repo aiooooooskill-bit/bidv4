@@ -8,6 +8,7 @@ serves a section; whatever is left unchosen is recorded as a gap.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -17,9 +18,30 @@ from . import writing_plan
 ROW = '| {章节路径} | {用途} | {招标依据} | {材料} | {采用范围} | {要求年度} | {必要适配} | {缺口} |'
 
 
+class MaterialAssessment(BaseModel):
+    material: str = Field(min_length=1, description='实际精读的原始kb_ID/blk_ID，或明确授权撰写条目id')
+    conclusion: Literal['适用', '部分适用', '不适用', '待核实']
+    reason: str = Field(min_length=1, description='结合本项目、本包原文条件及原件实际内容说明，不能只重复标题')
+    evidence: list[str] = Field(min_length=1, description='实际要求出处及材料页码、段落或表格位置；不得以候选摘要代替精读')
+
+
 class Choice(BaseModel):
     section: str = Field(description='guide_candidates 返回的章节路径，逐字照抄')
-    materials: list[str] = Field(description='该章节采用的候选名称，照抄 candidates 中的 name；都不适用时填空数组')
+    materials: list[str] = Field(description='最终采用ID的原生数组，不是待核实候选集。不适用或待核实的候选只记assessments，不放入materials；无可采用材料填[]。使用原始kb_ID/blk_ID或本节明确授权撰写的条目id，非文件名。')
+    assessments: list[MaterialAssessment] = Field(description='原生对象数组，不能编码成JSON字符串。例如[{"material":"kb_真实ID","conclusion":"不适用","reason":"本包要求与原件差异","evidence":["d1L原文行号","原件页码"]}]。不适用或待核实不放入materials。')
+    gap: str = Field(default='', description='未覆盖要求及实际检索情况，未采用材料时说明具体缺口；制作时落实Word批注')
+
+
+def material_versions(materials):
+    from .asset_usage import current_assets
+    from .page_flow import file_hash
+    from ..knowledge import store
+    originals = current_assets([key for key in materials if key.startswith('kb_')])
+    for key, version in originals.items():
+        item = db.kb_get_item(key)
+        path = store.kb_files_dir() / item['file_name'] if item else None
+        version['sha256'] = file_hash(path) if path and path.is_file() else None
+    return {**originals, **writing_plan.material_basis([{'材料': key} for key in materials if key.startswith('blk_')])}
 
 
 def _cell(value):
@@ -87,14 +109,14 @@ def _sections(tid):
     from ..knowledge.types import type_name
     from ..tools import body_contract
     from ..tools.validate_analysis import citation_ranges
-    from . import bidder, build_state, delivery_materials, outline_reconciliation, outline_requirements
+    from . import bidder, build_state, outline_reconciliation, outline_requirements
 
     bidder_state = bidder.require_confirmed(tid)
     company = bidder_state['company_id']
     requirements = outline_requirements.read(tid)
     items = outline_requirements.placements(requirements)
-    templates = outline_requirements.templates(requirements)
-    sources = [path.name for path in artifact_store.sources_dir(tid).iterdir() if path.is_file()]
+    from .source_evidence import documents
+    sources = [doc['name'] for doc in documents(tid, 'analysis')]
     blocks = {block['title']: block for block in material_blocks()}
     originals = [item for item in db.kb_list_items() if item['company_id'] == company]
     titles = Counter(item['title'] for item in originals)
@@ -112,6 +134,8 @@ def _sections(tid):
     result = []
     sections = build_state.sections(tid)
     ledger = build_state.section_deliverables(tid, sections)
+    from .lot_analysis import sources as source_data
+    data = source_data(tid)
     returned = build_state.read(tid).get('returned_materials', {})
     page_paths, page_request = _page_request(tid)
     for section in sections:
@@ -125,44 +149,33 @@ def _sections(tid):
         base = {'章节路径': section['path'], '招标依据': section['evidence'], '要求年度': section['accounting_year'] or '—',
                 '必要适配': '—', '缺口': '—'}
         entry = {'section': section['path'], 'title': title, 'base': base, 'rows': None, 'candidates': {}, 'obligations': list(ledger[section['path']])}
+        entry['source_requirements'] = outline_reconciliation.source_context(ledger[section['path']], data)
         entry['rewrite'] = rewrite_brief(section)
-        template = templates.get(key)
-        cited = next(iter(citation_ranges(template['依据'], sources, {'file': None})), None) if template else None
-        proofs = delivery_materials.proof_rules(ledger[section['path']])
-        entry['proofs'] = proofs
+        cited = list(dict.fromkeys(tuple(ref) for item in ledger[section['path']].values()
+                                  if not item.get('inherited') for ref in item.get('template', [])))
+        template = bool(cited)
         if section.get('generated_checklist'):
             entry['rows'] = [{**base, '用途': '资料清单', '材料': '—', '采用范围': '—'}]
         elif body_contract.is_pricing(title):
             entry['rows'] = [{**base, '用途': '报价批注', '缺口': '报价内容由用户后续自行补充',
-                              '材料': 'sources/' + cited[0] if cited else '—',
-                              '采用范围': f'L{cited[1]}-L{cited[2]}' if cited else '—'}]
-        elif kind == '格式件' and cited:
-            scope = f'L{cited[1]}-L{cited[2]}'
-            entry['rows'] = [{**base, '用途': '格式件', '材料': 'sources/' + cited[0], '采用范围': scope,
-                              '必要适配': '只填已确认的投标主体和授权信息'}]
+                              '材料': 'sources/' + name, '采用范围': f'L{start}-L{end}'}
+                             for name, start, end in cited] if cited else [{**base, '用途': '报价批注',
+                              '缺口': '报价内容由用户后续自行补充', '材料': '—', '采用范围': '—'}]
+        elif template and cited:
+            entry['rows'] = [{**base, '用途': '格式件', '材料': 'sources/' + name, '采用范围': f'L{start}-L{end}',
+                              '必要适配': '保留完整原格式，填写已知项目、主体、签署信息及本轮默认响应；未知空位批注，报价按报价例外处理'} for name, start, end in cited]
+        elif kind == '格式件':
+            entry['rows'] = [{**base, '用途': '格式件', '材料': '—', '采用范围': '—',
+                              '缺口': '原表样范围待定位，回查招标附件；不得改用技术素材代替'}]
         elif title == '封面':
             entry['rows'] = [{**base, '用途': '排版', '材料': '—', '采用范围': '—'}]
-        elif proofs or kind in ('证明', '财报') or section['delivery'] == '模板或附件填充':
+        elif kind in ('证明', '财报') or section['delivery'] == '模板或附件填充':
             entry['need'] = '公司原件'
-            year = section['accounting_year']
-            # Candidates are the originals the library's own search ranks for this section, named
-            # by the title and type their owner gave them; which of them fits is the model's call.
-            found = ([item['id'] for item in originals] if proofs else
-                     dict.fromkeys(hit['item_id'] for hit in search_assets(title, company_id=company, limit=8)))
+            found = dict.fromkeys([*(hit['item_id'] for hit in search_assets(title, company_id=company, limit=8)), *(item['id'] for item in originals)])
             for item in filter(None, map(db.kb_get_item, found)):
-                if (item['company_id'] == company and (not year or writing_plan.asset_years(item) == {year})
-                        and all(not delivery_materials.mismatch(item, proof, bidder_state) for proof in proofs)):
+                if item['company_id'] == company:
                     name = item['title'] if titles[item['title']] == 1 else f"{item['title']}（{item['file_name']}）"
                     entry['candidates'][name] = {**item, 'note': type_name(item.get('doc_type'))}
-            # One original the section names outright needs no choosing: the only credit record,
-            # or the only original whose own title the section title contains.
-            wanted = outline_reconciliation.title_key(title)
-            names = {item['id']: outline_reconciliation.title_key(item['title']) for item in entry['candidates'].values()}
-            named = [item for item in entry['candidates'].values()
-                     if item['id'] not in returned.get(section['path'], {})
-                     and (proofs or len(names[item['id']]) >= 4 and names[item['id']] in wanted)]
-            if len(named) == 1 and section['path'] not in returned:
-                entry['rows'] = [{**base, '用途': '原件证明', '材料': named[0]['id'], '采用范围': '整件'}]
         else:
             entry['need'] = '撰写素材'
             for name in _candidates(title + ' ' + source_text(section['evidence']), blocks):
@@ -175,11 +188,16 @@ def _sections(tid):
                                if item['id'] not in entry['returned']}
         result.append(entry)
     from .directory_update import preserved_guide_rows
+    from .page_flow import digest
     preserved = preserved_guide_rows(tid)
     for entry in result:
         # 已退回重选的章节不再沿用目录增量前的旧选材行。
         if entry['section'] in preserved and entry['section'] not in returned:
-            entry['rows'] = preserved[entry['section']]
+            old_review = build_state.read(tid).get('guide_assessments', {}).get(entry['section'], {})
+            required = any(row['材料'].startswith(('kb_', 'blk_')) and row['用途'] in ('原件证明', '技术整章') for row in preserved[entry['section']])
+            if not required or (old_review.get('requirements_hash') == digest(entry['source_requirements'])
+                                and old_review.get('material_versions') == material_versions(old_review.get('materials', []))):
+                entry['rows'] = preserved[entry['section']]
     return result
 
 
@@ -199,7 +217,7 @@ def _block_rows(base, block):
     file = db.mt_get_file(stored['file_id']) if stored else None
     if not file:
         raise ValueError('选中的素材块或原件记录不存在：' + block['title'])
-    row = {**base, '用途': '技术整章', '材料': block['id'], '必要适配': '仅替换已确认的项目名称'}
+    row = {**base, '用途': '技术整章', '材料': block['id'], '必要适配': '采用适用完整章节及图表，按本项目原文适配名称、期限和服务承诺；未知参数留空批注，不照搬额外承诺，不改历史案例事实'}
     if Path(file['file_name']).suffix.lower() == '.pdf':
         return [{**row, '采用范围': '整件'}]
     chapters = materials_lib.chapter_candidates(stored)
@@ -214,9 +232,8 @@ def _block_rows(base, block):
 
 def _gap(entry):
     proof = entry.get('need') == '公司原件'
-    expected = '、'.join(rule['label'] for rule in entry['proofs'])
     return [{**entry['base'], '用途': '原件证明' if proof else '技术整章', '材料': '—', '采用范围': '—',
-             '缺口': '缺少' + (expected or f"{entry['title']}{'原件' if proof else '的适用素材'}")}]
+             '缺口': '尚未采用' + f"{entry['title']}{'原件' if proof else '的适用素材'}" + '；按实际检索结果核对，未匹配部分留空加Word批注'}]
 
 
 def rewrite_brief(section):
@@ -255,21 +272,20 @@ def candidates(tid, session):
                            'decided': entry['rows'][0]['用途'] + '（程序已按目录确定）'})
         elif entry['candidates']:
             listed.append({'section': entry['section'], 'title': entry['title'], 'need': entry['need'],
-                           'candidates': [{'name': name, **({'note': item['note']} if item.get('note') else {})}
+                           'candidates': [{'id': item['id'], 'name': name, **({'note': item['note']} if item.get('note') else {})}
                                           for name, item in entry['candidates'].items()]})
         else:
-            listed.append({'section': entry['section'], 'title': entry['title'],
-                           'decided': f"资料库中没有{entry['need']}候选，将登记为缺口"})
+            listed.append({'section': entry['section'], 'title': entry['title'], 'need': entry['need'],
+                           'candidates': [], 'notice': '本次推荐未定位适用资料；可继续检索并按真实ID采用，不能据此认定资料库没有'})
     for item, entry in zip(listed, entries):
         item['obligations'] = entry['obligations']
-        if entry['proofs']:
-            item['evidence_conditions'] = entry['proofs']
+        item['source_requirements'] = entry['source_requirements']
         if entry['returned']:
             item['returned'] = entry['returned']
         if entry['rewrite']:
             item['rewrite'] = entry['rewrite']
     return {'sections': listed,
-            'next': '仅提交要采用的候选，未选章节登记缺口。指引已保存时，只重新提交已退回的章节。'}
+            'next': '精读并判断适用后提交原始kb_ID/blk_ID，不局限推荐列表。确实没有适用材料才留空；已有指引只提交已退回章节。'}
 
 
 def return_material(tid, session, path, material, reason):
@@ -306,9 +322,13 @@ def plan(tid, session, choices):
         returned = {path: rejected for path, rejected in returned.items() if path in record['section_paths']}
     if current and not returned:
         return {'saved': False, 'message': '写作指引已就绪；确认选错时先调用 return_guide_material 退回具体原件'}
-    chosen = {}
+    chosen, assessments = {}, {}
     for choice in map(Choice.model_validate, choices):
-        chosen.setdefault(normalize_work_path(choice.section).removeprefix('work/'), []).extend(choice.materials)
+        path = normalize_work_path(choice.section).removeprefix('work/')
+        if path in chosen:
+            return {'saved': False, 'issues': ['同一章节集中提交一次材料及适用结论：' + path]}
+        chosen[path] = choice.materials
+        assessments[path] = choice
     if record['kind'] == 'revise' and chosen.keys() - set(record['section_paths']):
         return {'saved': False, 'issues': ['只能重选本轮所选章节的材料']}
     rows, problems, blocked = [], [], []
@@ -321,10 +341,10 @@ def plan(tid, session, choices):
     if returned:
         for row in writing_plan.read(tid):
             previous.setdefault(row['章节路径'], []).append(row)
-    selectable = {entry['section'] for entry in entries if entry['candidates']}
+    selectable = {entry['section'] for entry in entries if entry['rows'] is None}
     paths = {entry['section'] for entry in entries}
     problems.extend(f'{path}：不在当前目录中' for path in sorted(chosen.keys() - paths))
-    problems.extend(f'{path}：请仅提交该节候选中的选择' for path in sorted(chosen.keys() - selectable) if chosen[path])
+    problems.extend(f'{path}：本节采用招标原表样或已有固定选材，请先核对实际用途' for path in sorted(chosen.keys() - selectable) if chosen[path])
     for entry in entries:
         path = entry['section']
         if current and path not in returned:
@@ -334,35 +354,62 @@ def plan(tid, session, choices):
             rows.extend(entry['rows'])
             continue
         try:
+            choice = assessments.get(path)
+            if choice is None:
+                problems.append(path + '：请精读本节要求与实际材料，提交适用结论；确实未匹配也说明缺口')
+                continue
+            decisions = {item.material: item for item in choice.assessments}
+            if len(decisions) != len(choice.assessments):
+                problems.append(path + '：同一材料只登记一个适用结论')
+                continue
             picked = []
-            for name in dict.fromkeys(item.strip() for item in chosen.get(path, [])):
-                if name not in entry['candidates']:
-                    problems.append(f'{path}：不在本节的候选内：{name}')
+            offered = {item['id']: item for item in entry['candidates'].values()}
+            for key in dict.fromkeys(item.strip() for item in chosen.get(path, [])):
+                if key not in decisions or decisions[key].conclusion not in ('适用', '部分适用'):
+                    problems.append(f'{path}：采用材料须先登记模型精读的适用结论与出处：{key}')
+                    continue
+                item = offered.get(key)
+                if item is None and key.startswith('kb_'):
+                    from .bidder import require_confirmed
+                    item = db.kb_get_item(key)
+                    if item and item['company_id'] != require_confirmed(tid)['company_id']:
+                        problems.append(f'{path}：资料不属于当前投标主体：{key}')
+                        continue
+                elif item is None and key.startswith('blk_'):
+                    item = db.mt_get_block(key)
+                if item is None:
+                    problems.append(f'{path}：未找到真实资料ID：{key}；请使用检索返回的原始kb_ID/blk_ID，不填名称')
                 else:
-                    picked.append(entry['candidates'][name])
+                    picked.append(item)
             if not picked:
-                rows.extend(_gap(entry))
-            elif entry['need'] == '公司原件':
-                rows.extend({**entry['base'], '用途': '原件证明', '材料': item['id'], '采用范围': '整件'} for item in picked)
+                if not choice.gap.strip():
+                    problems.append(path + '：未采用材料时说明实际检索及未覆盖要求，不直接认定资料库没有')
+                rows.extend([{**row, '缺口': choice.gap.strip() or row['缺口']} for row in _gap(entry)])
             else:
                 if any(item['id'] == AUTHORED for item in picked):
                     rows.extend(_authored_rows(entry))
                 for block in picked:
-                    if block['id'] != AUTHORED:
+                    if block['id'].startswith('kb_'):
+                        rows.append({**entry['base'], '用途': '原件证明', '材料': block['id'], '采用范围': '整件'})
+                    elif block['id'] != AUTHORED:
                         rows.extend(_block_rows(entry['base'], block))
+                if choice.gap.strip():
+                    for row in rows:
+                        if row['章节路径'] == path:
+                            row['缺口'] = choice.gap.strip()
         except (ValueError, OSError) as error:
             blocked.append(f'{path}：{error}')
     if blocked:
         return {'saved': False, 'blocked': True, 'issues': blocked}
-    used = {}
+    used, notices = {}, []
     for row in rows:
         if row['用途'] == '技术整章' and row['材料'].startswith('blk_'):
             path = row['章节路径']
             first = used.setdefault(row['材料'], path)
             if first != path:
-                message = f'{path}：同一素材已在 {first} 采用，请为本节选择其他适用素材'
-                if message not in problems:
-                    problems.append(message)
+                message = f'{path} 与 {first} 采用同一素材，请按各章职责核对重复内容；本项不阻断保存'
+                if message not in notices:
+                    notices.append(message)
     if problems:
         return {'saved': False, 'issues': problems}
     header = '| ' + ' | '.join(writing_plan.COLUMNS) + ' |\n|' + '---|' * len(writing_plan.COLUMNS)
@@ -373,8 +420,20 @@ def plan(tid, session, choices):
     else:
         content = '# 写作指引\n\n## 逐章选材计划\n\n' + header + '\n' + '\n'.join(
             ROW.format(**{column: _cell(row[column]) for column in writing_plan.COLUMNS}) for row in rows) + '\n'
-    problems = build_state.save_planned_guide(tid, session, record['action_id'], content, corrected=returned)
+    from .page_flow import digest
+    reviews = {path: {**choice.model_dump(exclude={'section', 'materials'}),
+                      'materials': choice.materials, 'obligations': next(e['obligations'] for e in entries if e['section'] == path),
+                      'requirements_hash': digest(next(e['source_requirements'] for e in entries if e['section'] == path)),
+                      'material_versions': material_versions(choice.materials)}
+               for path, choice in assessments.items() if path in selectable}
+    all_reviews = {**build_state.read(tid).get('guide_assessments', {}), **reviews}
+    content = content.split('\n## 材料适用性核实', 1)[0]
+    if all_reviews:
+        content += '\n## 材料适用性核实\n\n' + '\n'.join(
+            f'- {path}｜{item["material"]}｜{item["conclusion"]}｜{_cell(item["reason"])}｜依据：{_cell("；".join(item["evidence"]))}'
+            for path, review in all_reviews.items() for item in review['assessments']) + '\n'
+    problems = build_state.save_planned_guide(tid, session, record['action_id'], content, corrected=returned, assessments=reviews)
     if problems:
         return {'saved': False, 'blocked': True, 'issues': problems}
-    return {'saved': True, 'reselected': sorted(returned), 'message': '写作指引及依据已保存。',
+    return {'saved': True, 'reselected': sorted(returned), 'message': '写作指引及依据已保存。', 'notices': notices,
             'gaps': [f"{row['章节路径']}：{row['缺口']}" for row in rows if row['缺口'] != '—']}

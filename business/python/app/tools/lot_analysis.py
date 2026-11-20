@@ -19,15 +19,13 @@ class LotEvidence(BaseModel):
 
 
 def _write(document, content_md):
-    from ..services import source_evidence
-    from ..services.report_markdown import model_markdown, save_analysis
+    from ..services.report_markdown import save_analysis
     run=runctx.current_run()
-    report = model_markdown(content_md, documents=source_evidence.documents(run.task_id, 'analysis'))
-    return save_analysis(run.task_id, run.conversation_id, document, report)
+    return save_analysis(run.task_id, run.conversation_id, document, content_md)
 
 
 def write_analysis(document: Document, content_md: str) -> dict:
-    """保存本轮单包招标解读。content_md 是完整 Markdown，每表最后一列为依据，例如 d1L12 或 d1L12-L15。"""
+    """保存本轮单包招标解读原稿。引用可用 d1L12 或 d1L12-L15，能定位则绑定原文，无法定位标为待定位并继续保存；名称、分类、层级和完整性由模型判断。"""
     from ..services import lots
     run=runctx.current_run()
     if lots.info(run.task_id):raise ValueError('多包子项目请使用write_lot_analysis')
@@ -40,6 +38,6 @@ def lot_analysis_context() -> dict:
 
 
 def write_lot_analysis(document: Document, content_md: str) -> dict:
-    """保存本轮多包子项目招标解读。标题包含当前包完整名称，content_md 是完整 Markdown，每表最后一列为依据。"""
+    """保存本轮多包子项目解读原稿。引用能定位则绑定原文，无法定位标为待定位并保存；名称、分类、层级和完整性由模型判断。"""
     run=runctx.current_run();lot_analysis.scope(run.task_id)
     return _write(document, content_md)

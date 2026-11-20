@@ -2,7 +2,7 @@ import {useState,useSyncExternalStore,type ReactNode} from 'react';
 import {Modal} from './Modal';
 import {displayText} from '../lib/displayText';
 import {ApiError,type Flow,type Execution} from '../api';
-import {actionSatisfied,actionNames,deliveryReady} from '../../shared/delivery-status.js';
+import {actionSatisfied,actionNames,generationReady} from '../../shared/delivery-status.js';
 
 type Submission=Pick<Execution,'kind'|'sections'|'created_at'>;
 export type TaskNotice={id:string;scope:string;kind:'error'|'warning';title:string;message:string;detail?:string;version?:string;body?:ReactNode;execution?:Execution;submission?:Submission;action?:{label:string;run:()=>void|Promise<void>}};
@@ -61,7 +61,7 @@ export function syncExecutionNotices(tid:string,flow:Flow){
   if(gaps.length)putNotice({id:gapsId,scope:tid,kind:'warning',title:'整册有待处理缺口',message:'缺口不影响合册和正式发布，已在对应章节加批注；建议按需处理。',detail:gaps.join('\n'),version:JSON.stringify(gaps)});else clearNotice(gapsId);
   const preparationId=tid+':preparation-stale',preparation=directoryUpdate?[]:([{key:'guide',label:'写作指引'},{key:'promises',label:'关键事实与承诺'}] as const).filter(stage=>flow.build_preparation[stage.key]==='stale'||flow.body_files.length>0&&flow.build_preparation[stage.key]!=='ready');
   if(preparation.length)putNotice({id:preparationId,scope:tid,kind:'warning',title:'制作准备待核对',message:'请补齐或核对保存'+preparation.map(stage=>stage.label).join('、')+'后，再修改正文。',version:flow.input_versions.revise});else clearNotice(preparationId);
-  if(deliveryReady(flow))clearNotice(tid+':export');
+  if(generationReady(flow))clearNotice(tid+':export');
   const current=flow.execution;
   for(const notice of [...items,...dismissed.values()]){
     if(notice.scope!==tid)continue;

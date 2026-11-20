@@ -14,7 +14,10 @@ import {recordEvidenceReads,evidenceSourceNames,evidenceSources,sourceReadGaps} 
 import {jsonResponse} from './markdown.mjs';
 import {Workflows} from './workflow.mjs';
 import {chatToolNames} from '../agent.mjs';
-import {subtaskProviderNames,writingReadTools} from './preset.mjs';
+import {subtaskProviderNames,writingReadTools,preparationPolicy} from './preset.mjs';
+import {validationActions} from './section-dispatch.mjs';
+import {missingChapterReviews} from './chapter-review.mjs';
+import {requestSectionRevision,checkRevisionInputs} from './chapter-revisions.mjs';
 import {apply as applySpawnProvider} from '@deepseek-ai/dsh-subagent-spawn-in-process';
 import {conversationTasks,taskForAgent,pendingForAction} from './conversations.mjs';
 const actions=join(dataRoot,'actions'),locks=join(dataRoot,'locks'),knowledgeJobs=join(dataRoot,'knowledge-jobs');
@@ -22,9 +25,11 @@ const stageChatNames=chatToolNames.filter(name=>!['ooo_bidpliot_run','ooo_bidpli
 const requiredAnalysis=analysisDocuments.map(name=>name+'.md');
 const nativeToolDiscipline='工具必须实际执行并取得回执，不能把工具调用标签当作聊天正文。若当前模型使用XML工具协议，<tool_call>后必须换行，<function=工具名>及各参数标签按协议独立成行。成果必须通过本阶段写入工具保存，不能只输出到聊天。';
 // A directory update that leaves nothing to write only needs the volume reassembled.
+const directoryBasis=state=>state.directory?createHash('sha256').update(JSON.stringify(state.directory.content)).digest('hex'):null;
 const assembleOnly=record=>record?.kind==='build'&&!record.read_only&&Boolean(record.directory_update_version)&&!(record.section_paths??[]).length;
 const readOnlyInstruction='本轮为明确只读任务。按原始要求派发所选现稿的读取、核验及逐节validate_body；主线程和写手均不修改任何正文、共享准备或目录。不因现有规划、主体快照或待办默认转为业务实质审查或追加取证；原始要求未点名的业务问题仅记录。回收所有任务后按工具真实结果汇报并结束，不重启阶段、不合册。';
-const instructions={discover:'只识别采购包及原文依据，不生成结构解读。',review:'报价相关内容排除实质和填写完整性审查，不将保留的报价空白及批注判为遗漏、扣分或否决风险，不要求补充报价；仅核对原文保护。调用 prepare_review_documents 解析并读取本轮招标与投标文件，结合当前有效解读、目录和正文逐项审查，依据原文件回查。调用save_review_report提交完整content_md。每表最后两列为招标依据、投标依据，填写来源编号与行号，如d1L12或d1L12-L15，多处用中文分号分隔。程序绑定解析稿并生成完整文件名和行号；路径由程序绑定，不使用write/edit，不选择历史报告路径，报告只写一个标题后立刻放汇总表格，所有文字说明、审查范围、日期及其他信息都放在全部表格之后。注明文件名及实际行号、未覆盖范围和待确认事项；不编造事实，不修改原件。写完报告后结束本轮。',analyse:'按document-parse和tender-analysis技能解析页面指定的全部来源，完成八份解读文件。结束后停轮。',outline:'按tender-outline技能生成并发布单册或多册目录，结束后停轮。',guide:'按tender-body技能调用run_preparation_writer(stage=guide)，仅生成body/写作指引.md，结束后停轮。',promises:'按tender-body技能调用run_preparation_writer(stage=promises)，仅生成body/关键事实与承诺.md；承诺写手返回需要用户决定的事项时，主线程按写手交回的问题用ask_user_question原样一次提问后停轮，页面答复自动追加到承诺清单并记录。多包承诺登记仍由主线程用lot_input_context / plan_lot_inputs完成。结束后停轮。',body:'按tender-body技能生成页面所选章节。先读取build_preparation，复用ready规划，只补齐缺失准备；写作指引缺失或过时时调用run_preparation_writer(stage=guide)，承诺准备缺失或过时时调用run_preparation_writer(stage=promises)。承诺写手返回需要用户决定的事项时，主线程按写手交回的问题用ask_user_question原样一次提问后停轮，页面答复自动追加到承诺清单并记录，页面答复后同会话继续。多包承诺登记仍由主线程用lot_input_context / plan_lot_inputs完成。已有承诺值保持原样，变更须由用户在页面编辑保存。两份准备ready后只写sections指定章节并逐章校验，不扩展范围，不合册。页面instruction明确要求撰写所选章节、且其指引行为缺口时，写作或派发前由主线程对这些章节用return_guide_material退回（material填 —），guide_candidates取候选，plan_guide选择「按重写指令撰写」。',revise:'按tender-body技能仅处理页面instruction明确要求的所选现稿片段。先读取真实原稿及定位，定向修改后逐节validate_body；不因规划、缺口或已有主体快照而自行补写、插图或加批注。页面instruction明确要求补充或替换资料原件时，由主线程先用return_guide_material退回本节（缺口的material填 —，reason必填），用guide_candidates取候选，plan_guide只提交本节，再用docx_image_insert或现有原件插入工具在现稿指定位置插入完整原件并validate_body；保留现稿，不用docx_section_create创建或重建本节。页面instruction明确要求撰写本章正文、且本节指引行为缺口时，同样先用return_guide_material退回本节（material填 —），guide_candidates取候选，plan_guide只为本节选择「按重写指令撰写」，再在现稿上定向写入并validate_body；只改措辞或只补原件的修改不改指引行。未被点名内容及其他章节全部保留。',build:'按tender-body技能执行完整制作：用build_preparation读取当前规划状态，写作指引缺失或过时时调用run_preparation_writer(stage=guide)；承诺准备缺失或过时时调用run_preparation_writer(stage=promises)。承诺写手返回需要用户决定的事项时，主线程按写手交回的问题用ask_user_question原样一次提问后停轮，页面答复自动追加到承诺清单并记录，页面作答后在同一会话继续。多包承诺登记仍由主线程用lot_input_context / plan_lot_inputs完成。两份规划就绪后调用run_body_writers，由程序补写尚无正文和标为draft的未完成章节；不覆盖已有章节，不因当前选中章节缩小整本范围。逐节校验、全局检查，全部所需章节存在后合册；缺口章节已按指引加批注的照常合册并发布，缺口作为待处理提示列出，不阻止发布。自动流程的过时指引先按当前契约重新规划；预检无法通过时保留原件和范围并反馈具体阻断，不将注入失败改成缺料。承诺过时但内容未变时直接重新登记，不另写覆盖。已存在但依据变化的正文保留并点名待核对，不擅自改写。'};
+const instructions={discover:'只识别采购包及原文依据，不生成结构解读。',review:'报价相关内容排除实质和填写完整性审查，不将保留的报价空白及批注判为遗漏、扣分或否决风险，不要求补充报价；仅核对原文保护。调用 prepare_review_documents 解析并读取本轮招标与投标文件，结合当前有效解读、目录和正文逐项审查，依据原文件回查。调用save_review_report提交完整content_md。每表最后两列为招标依据、投标依据，填写来源编号与行号，如d1L12或d1L12-L15，多处用中文分号分隔。程序绑定解析稿并生成完整文件名和行号；路径由程序绑定，不使用write/edit，不选择历史报告路径，报告只写一个标题后立刻放汇总表格，所有文字说明、审查范围、日期及其他信息都放在全部表格之后。注明文件名及实际行号、未覆盖范围和待确认事项；不编造事实，不修改原件。写完报告后结束本轮。',analyse:'按document-parse和tender-analysis技能解析页面指定的全部来源，完成八份解读文件。结束后停轮。',outline:'按tender-outline技能生成并发布单册或多册目录，结束后停轮。',guide:'按tender-body技能调用run_preparation_writer(stage=guide)，仅生成body/写作指引.md，结束后停轮。',promises:'按tender-body技能调用run_preparation_writer(stage=promises)，仅生成body/关键事实与承诺.md；承诺写手返回后主线程复核事实及逐章批注待办，人员、承诺、偏离按默认响应与Word批注处理，不单独询问；只有精读原件后仍无法解决、既有授权未覆盖的真实冲突或互斥选择才集中提问，真实答复自动记入清单。多包承诺登记仍由主线程用lot_input_context / plan_lot_inputs完成。结束后停轮。',body:'按tender-body技能生成页面所选章节。先读取build_preparation，复用ready规划，只补齐缺失准备；写作指引缺失或过时时调用run_preparation_writer(stage=guide)，承诺准备缺失或过时时调用run_preparation_writer(stage=promises)。承诺写手返回后主线程复核事实及逐章批注待办，人员、承诺、偏离按默认响应与Word批注处理，不单独询问；只有精读原件后仍无法解决、既有授权未覆盖的真实冲突或互斥选择才集中提问，真实答复自动记入清单，页面答复后同会话继续。多包承诺登记仍由主线程用lot_input_context / plan_lot_inputs完成。真实用户确认值保留；漏读或错误机器缺口通过准备写手correction定向更正，不能擅改真实用户决定。两份准备ready后只写sections指定章节并逐章校验，不扩展范围，不合册。页面instruction明确要求撰写所选章节、且其指引行为缺口时，写作或派发前由主线程对这些章节用return_guide_material退回（material填 —），guide_candidates取候选，plan_guide选择「按重写指令撰写」。',revise:'主线程先核对本轮要求和共享台账，再调用run_body_writers派发子Agent完成所选现稿片段修改。主线程不直接写正文；子Agent读取真实原稿定位、定向修改后回读并逐节validate_body；不因规划、缺口或已有主体快照而自行补写、插图或加批注。页面instruction明确要求补充或替换资料原件时，由主线程先用return_guide_material退回本节（缺口的material填 —，reason必填），用guide_candidates取候选，plan_guide只提交本节，准备完成后调用run_body_writers，由子Agent采用原件；明确模板替换先plan_template_replacement登记，再派发子Agent用docx_source_replace并回读核实；保留现稿，不用docx_section_create创建或重建本节。页面instruction明确要求撰写本章正文、且本节指引行为缺口时，同样先用return_guide_material退回本节（material填 —），guide_candidates取候选，plan_guide只为本节选择「按重写指令撰写」，再在现稿上定向写入并validate_body；只改措辞或只补原件的修改不改指引行。未被点名内容及其他章节全部保留。',build:'按tender-body技能执行完整制作：用build_preparation读取当前规划状态，写作指引缺失或过时时调用run_preparation_writer(stage=guide)；承诺准备缺失或过时时调用run_preparation_writer(stage=promises)。承诺写手返回后主线程复核事实及逐章批注待办，人员、承诺、偏离按默认响应与Word批注处理，不单独询问；只有精读原件后仍无法解决、既有授权未覆盖的真实冲突或互斥选择才集中提问，真实答复自动记入清单，页面作答后在同一会话继续。多包承诺登记仍由主线程用lot_input_context / plan_lot_inputs完成。两份规划就绪后调用run_body_writers，由程序补写尚无正文和标为draft的未完成章节；不覆盖已有章节，不因当前选中章节缩小整本范围。逐节校验、全局检查，全部所需章节存在后合册；缺口章节已按指引加批注的照常合册并发布，缺口作为待处理提示列出，不阻止发布。自动流程的过时指引先按当前契约重新规划；预检无法通过时保留原件和范围并反馈具体阻断，不将注入失败改成缺料。承诺过时但内容未变时直接重新登记，不另写覆盖。已存在但依据变化的正文保留并点名待核对，不擅自改写。'};
+for(const kind of ['promises','body','build'])instructions[kind]+='\n'+preparationPolicy;
 async function jsonFile(p){try{return JSON.parse(await readFile(p,'utf8'))}catch(e){if(e.code==='ENOENT')return null;throw e}}
 async function atomic(p,data){await mkdir(resolve(p,'..'),{recursive:true});await writeFile(p+'.tmp',JSON.stringify(data));await rename(p+'.tmp',p)}
 function eventsView(events,questions,live){
@@ -93,7 +98,7 @@ export class BusinessRuntime{
    return next();
   },{global:true});
   this.turnStopOff=this.ctx.on('agent/turn-stopping',async({agent})=>{await this.analysisTurnStopping(agent);await this.outlineTurnStopping(agent);await this.buildTurnStopping(agent);await this.reviewTurnStopping(agent)},{global:true});
-  this.requestOff=this.ctx.on('agent/request',async({agent},next)=>{const config=await next(),tid=taskForAgent(agent);if(!tid)return config;const record=await jsonFile(join(actions,tid,'latest.json'));if(record?.session_id!==agent.id||record.end_seq!=null||record.stopped_at)return config;const model=await this.select(record.kind,config);if(JSON.stringify(model)!==JSON.stringify(record.model))await this.updateRecord(record,{model});return record.kind==='review'?{...config,maxTokens:model.maxTokens}:config},{global:true});
+  this.requestOff=this.ctx.on('agent/request',async({agent},next)=>{const config=await next(),tid=taskForAgent(agent);if(!tid)return config;const record=await jsonFile(join(actions,tid,'latest.json'));if(record?.session_id!==agent.id||record.end_seq!=null||record.stopped_at)return config;if(record.outline_correction||record.section_revision)throw new Error('本轮已请求定向回修，结束后由程序继续');if(record.parallel_analysis_error)throw new Error('并行解读未完成：'+record.parallel_analysis_error);const model=await this.select(record.kind,config);if(JSON.stringify(model)!==JSON.stringify(record.model))await this.updateRecord(record,{model});return record.kind==='review'?{...config,maxTokens:model.maxTokens}:config},{global:true});
   this.guardOff=installExecutionGuard(this.ctx,{preparationFailed:(tid,session,message)=>this.preparationProblem(tid,session,message),structureWritten:agent=>this.applyStageTools(agent,'analyse'),analysisWritten:async agent=>{const tid=taskForAgent(agent),record=await jsonFile(join(actions,tid,'latest.json'));if(record?.kind==='analyse')await this.updateRecord(record,{analysis_document_saved:true});}});
 
  }
@@ -120,7 +125,7 @@ export class BusinessRuntime{
  }
  async applyStageTools(agent,kind,readOnly=false){
   let topic=null,parallelAnalysis=false;
-  let mode=['lot-plan','lot-confirm','build-assemble'].includes(kind)?kind:readOnly?'writing-readonly':kind==='review'?'review':kind==='outline'?'outline':['discover','analyse'].includes(kind)?'analyse-pending':'default';
+  let mode=['lot-plan','lot-confirm','build-assemble'].includes(kind)?kind:readOnly?'writing-readonly':kind==='revise'?'writing-revise':['body','build'].includes(kind)?'writing-generate':kind==='review'?'review':kind==='outline'?'outline':['discover','analyse'].includes(kind)?'analyse-pending':'default';
   if(mode==='analyse-pending'){
    const tid=taskForAgent(agent);
    if(tid){try{await access(join(dataRoot,'workspace',tid,'work/analysis/structure.md'));mode='analyse-ready'}catch(error){if(error.code!=='ENOENT')throw error}try{await access(join(dataRoot,'workspace',tid,'_meta/lot.json'));mode='analyse-lot'}catch(error){if(error.code!=='ENOENT')throw error}}
@@ -134,7 +139,7 @@ export class BusinessRuntime{
   if(parallelAnalysis)mode='analyse-parallel';
   const current=this.stageTools.get(agent.id);if(current?.mode===mode&&current?.topic===topic&&current.agent===agent)return current.ready;
   if(current?.fiber){await current.fiber.dispose();while(current.fiber.inertia)await current.fiber.inertia}
-  const allow=parallelAnalysis?['run_parallel_analysis']:mode==='build-assemble'?[]:mode==='lot-plan'?['run_preparation_writer',...writingReadTools,'read_artifact','skill','write','edit','validate_body','build_preparation','guide_candidates','plan_guide','return_guide_material','lot_input_context','plan_lot_inputs']:mode==='lot-confirm'?[...writingReadTools,'lot_input_context','ask_user_question']:mode==='writing-readonly'?['ooo_bidpliot_status','ooo_bidpliot_read','ooo_bidpliot_run','task',...writingReadTools]:mode==='analyse-reading'?['read_source','read','read_image','skill','parse_document','check_pipeline_state','lot_analysis_context']:mode==='review'?[...stageChatNames,'read_source','read','read_image','save_review_report','glob','grep','skill','ask_user_question','prepare_review_documents','read_artifact']:mode==='outline'?[...stageChatNames,'read_source','read','read_image','glob','grep','skill','check_outline','write_source_deliverables','compose_outline','assemble_tender','read_artifact']:mode.startsWith('analyse-')?[...stageChatNames,'read_source','read','read_image','write','edit','glob','grep','skill','ask_user_question','parse_document','write_analysis','check_pipeline_state','validate_analysis','update_task_progress',...(mode==='analyse-lot'?['lot_analysis_context','write_lot_analysis']:mode==='analyse-ready'&&kind==='discover'?['identify_lots']:[])]:null;
+  const allow=parallelAnalysis?['run_parallel_analysis']:mode==='build-assemble'?[]:mode==='writing-generate'?[...stageChatNames,...writingReadTools,'run_preparation_writer','run_body_writers','review_body_results','guide_candidates','plan_guide','return_guide_material','lot_input_context','plan_lot_inputs','docx_format_rule','docx_section_repartition','docx_assemble_volume','request_section_revision','ask_user_question']:mode==='lot-plan'?['run_preparation_writer',...writingReadTools,'read_artifact','skill','write','edit','validate_body','build_preparation','guide_candidates','plan_guide','return_guide_material','lot_input_context','plan_lot_inputs']:mode==='lot-confirm'?[...writingReadTools,'lot_input_context','ask_user_question']:mode==='writing-revise'?[...stageChatNames,...writingReadTools,'run_body_writers','review_body_results','plan_template_replacement','guide_candidates','return_guide_material','plan_guide']:mode==='writing-readonly'?[...stageChatNames,'run_body_writers','review_body_results',...writingReadTools]:mode==='analyse-reading'?['read_source','read','read_image','skill','parse_document','check_pipeline_state','lot_analysis_context']:mode==='review'?[...stageChatNames,'read_source','read','read_image','save_review_report','glob','grep','skill','ask_user_question','prepare_review_documents','read_artifact']:mode==='outline'?[...stageChatNames,'read_source','read','read_image','glob','grep','skill','check_outline','write_source_deliverables','compose_outline','assemble_tender','read_artifact']:mode.startsWith('analyse-')?[...stageChatNames,'read_source','read','read_image','write','edit','glob','grep','skill','ask_user_question','parse_document','write_analysis','check_pipeline_state','validate_analysis','update_task_progress',...(mode==='analyse-lot'?['lot_analysis_context','write_lot_analysis']:mode==='analyse-ready'&&kind==='discover'?['identify_lots']:[])]:null;
   const ready=Promise.withResolvers();
   if(kind==='analyse'&&allow&&!parallelAnalysis)allow.push('run_parallel_analysis');
   const stageToolNames=mode.startsWith('analyse-')?allow.filter(name=>!['write','edit',...(mode==='analyse-lot'?['write_analysis']:[])].includes(name)):allow;
@@ -193,18 +198,19 @@ export class BusinessRuntime{
  async buildTurnStopping(agent){
   const tid=taskForAgent(agent);if(!tid)return;
   const record=await jsonFile(join(actions,tid,'latest.json'));
-  if(record?.kind!=='build'||record.session_id!==agent.id||record.end_seq!=null||record.stopped_at||this.executionOwners.get(tid)?.actionId!==record.action_id||(record.build_reminders??0)>=2)return;
+  if(record?.kind!=='build'||record.session_id!==agent.id||record.end_seq!=null||record.stopped_at||this.executionOwners.get(tid)?.actionId!==record.action_id||record.outline_correction||record.section_revision||(record.build_reminders??0)>=2)return;
   const questions=this.ctx.sessionProjections.snapshot(agent.session,['userQuestions']).values.userQuestions??{};
   if(pendingForAction(agent,record,questions).length)return;
   const workflow=await this.workflows.snapshot(tid);
   if(workflow?.state!=='running'||workflow.stage!=='build'||workflow.action_id!==record.action_id)return;
   const state=await business(this.ctx,'state',{task_id:tid}),missing=[];
   for(const key of ['guide','promises'])if(state.build_preparation[key]!=='ready')missing.push(key==='guide'?'写作指引':'关键事实与承诺');
-  for(const section of state.body_sections.filter(item=>(record.section_paths??[]).includes(item.path)))if(section.status!=='ready'||!section.validated_action_ids?.includes(record.action_id))missing.push(section.path);
+  for(const section of state.body_sections.filter(item=>(record.section_paths??[]).includes(item.path)))if(section.status!=='ready'||!validationActions(record).some(id=>section.validated_action_ids?.includes(id)))missing.push(section.path);
+  missing.push(...(await missingChapterReviews(record,state)).map(path=>path+'尚未回读核对本轮处理结果'));
   if(!state.volume_states.length||state.volume_states.some(volume=>!volume.assembled))missing.push('分册合成');
   if(!missing.length)return;
   await this.updateRecord(record,{build_reminders:(record.build_reminders??0)+1});
-  agent.steer(createUserMessage({source:{kind:'ooo-bidpliot-build-finish'},content:[{type:'text',text:'本轮自动制作尚未完成：'+missing.join('、')+'。请按 tender-body 技能只处理本轮未完成部分，使用原生工具调用而非输出工具调用标签；保留已有内容，不编造事实。需要用户裁决时提问并停轮。'}]}));
+  agent.steer(createUserMessage({source:{kind:'ooo-bidpliot-build-finish'},content:[{type:'text',text:'本轮自动制作尚未完成：'+missing.join('、')+'。请按 tender-body 技能只处理本轮未完成部分，使用原生工具调用而非输出工具调用标签；保留已有内容，不编造事实。人员未匹配、缺料、未知服务参数等依准备政策留空批注继续；只有已核对来源且既有授权未覆盖的真实冲突或互斥选择才提问并停轮。'}]}));
  }
  async reviewTurnStopping(agent){
   const tid=taskForAgent(agent);if(!tid)return;
@@ -288,15 +294,16 @@ export class BusinessRuntime{
  async projection(record,state){
   state??=await business(this.ctx,'state',{task_id:record.task_id});
   const outcome=record.outcome??this.executionView(record,(await this.handle(record)).agent);
-  const view={session_id:record.session_id,action_id:record.action_id,created_at:record.created_at,kind:record.kind,read_only:record.read_only===true,model:record.model,sections:record.sections??[],...outcome};
+  const view={session_id:record.session_id,action_id:record.action_id,created_at:record.created_at,kind:record.kind,read_only:record.read_only===true,continued_action_ids:record.continued_action_ids??[],model:record.model,sections:record.sections??[],...outcome};
   if(state.lot&&!state.lot.current&&view.state==='completed'){view.state='failed';view.error='共享招标原文或解读已变化，本标项成果需要重新核对'}
+  if(record.repair_of)view.repair_of=record.repair_of;
   if(record.stopped_at){view.state='stopped';view.questions=[];delete view.error}
   if(record.preparation_error&&!record.stopped_at&&view.state!=='running'){view.state='failed';view.questions=[];view.error=record.preparation_error}
   if(record.kind==='review'&&record.finished_state==='failed'){view.state='failed';if(record.review_error)view.error=record.review_error}
   if(view.state==='completed'&&record.kind==='review'&&(state.review.report?.session_id!==record.session_id||state.review.report?.action_id!==record.action_id)){view.state='failed';view.error=record.review_error??'本轮未生成有效审查报告'}
   const savedAfterCompletion=record.verified_completed_at&&['outline','guide','promises','body','revise','build'].includes(record.kind)&&manualDirectoryCurrent(state,{created_at:record.verified_completed_at});
   let validationMissing=false;
-  if(view.state==='completed'&&!savedAfterCompletion){
+  if(view.state==='completed'&&!savedAfterCompletion&&!record.section_revision&&!record.outline_correction){
    const names=new Set(state.files.map(f=>f.path));
    const structureWritten=state.files.some(file=>file.path==='analysis/structure.md'&&file.content?.trim()&&(file.modified_at>=record.created_at||record.analysis_before&&file.hash!==record.analysis_before[file.path]));
    if(record.kind==='discover'&&!state.lot_candidates)validationMissing=true;
@@ -305,16 +312,18 @@ export class BusinessRuntime{
     const presentation=await business(this.ctx,'analysis_markdown_status',{task_id:record.task_id});
     if(!presentation.ok){validationMissing=true;missing.push(...presentation.issues)}
     const progress=record.analysis_progress??analysisProgress(state.files,record.analysis_before,record.created_at);
-    if(state.lot){const bound=await business(this.ctx,'lot_analysis_status',{task_id:record.task_id});if(!bound.ok){validationMissing=true;missing.push(...bound.issues)}const wrong=state.files.filter(f=>f.path.startsWith('analysis/')&&!f.content?.split('\n').find(line=>/^#\s/.test(line))?.includes(state.lot.label));if(wrong.length){validationMissing=true;missing.push(...wrong.map(f=>f.path+'未标明当前采购包'));}}
+    if(state.lot){const bound=await business(this.ctx,'lot_analysis_status',{task_id:record.task_id});if(!bound.ok){validationMissing=true;missing.push(...bound.issues)}}
     const incomplete=progress.filter(p=>p.done!==p.total);
     validationMissing=validationMissing||incomplete.length>0;
     missing.push(...incomplete.map(p=>analysisCategories.find(c=>c.key===p.key).name+'未完成本轮写入'));
    }
    if(['build','body','revise'].includes(record.kind)){
     const selected=record.kind==='build'?state.body_sections.filter(s=>(record.section_paths??[]).includes(s.path)):record.section_paths?.length?state.body_sections.filter(s=>record.section_paths.includes(s.path)):state.body_sections;
-    const unverified=selected.filter(s=>s.status==='ready'&&!s.validated_action_ids?.includes(record.action_id));
+    const unverified=selected.filter(s=>s.status==='ready'&&!validationActions(record).some(id=>s.validated_action_ids?.includes(id)));
     validationMissing=unverified.length>0;
     missing.push(...unverified.map(s=>s.title+'未通过本轮校验'));
+    const unreviewed=await missingChapterReviews(record,state);
+    if(unreviewed.length){validationMissing=true;missing.push(...unreviewed.map(path=>path+'：'+(record.section_reviews?.[path]?.explanation??record.writer_results?.find(item=>item.path===path&&!item.ok)?.error??'尚未回读确认本次事项是否完成')))}
    }
    if(record.kind==='outline'&&!manualDirectoryCurrent(state,record)){const verification=await business(this.ctx,'outline_status',{task_id:record.task_id,action_id:record.action_id});if(!verification.ok)missing.push(verification.error)}
    if(['body','revise','guide','promises'].includes(record.kind)){
@@ -331,7 +340,18 @@ export class BusinessRuntime{
    }
    if(missing.length){view.state='failed';view.error=record.preparation_error??'本轮未产出所需文件：'+missing.join('、')+'。已有成果保留，请重新发起该阶段。'+(volumeNote?'\n'+volumeNote:'')}
   }
-  if(view.state==='failed')view.resolved=!validationMissing&&actionSatisfied(state,record);
+  if(['build','body','revise'].includes(record.kind)){
+   const selected=state.body_sections.filter(s=>!record.section_paths?.length||record.section_paths.includes(s.path));
+   view.warnings=selected.flatMap(s=>(s.pending_items??[]).map(item=>s.title+'：'+item.message));
+   if(!record.read_only)for(const section of state.body_sections){
+    if(section.status==='stale'&&section.dependency_paths?.some(path=>record.section_paths?.includes(path)))view.warnings.push(section.title+'：关联正文依据待更新；单章任务未自动扩大修改范围，整本也尚未同步该项');
+   }
+  }
+  if((record.section_revision||record.outline_correction)&&!record.preparation_error&&['completed','failed'].includes(view.state)){
+   view.state=this.settling.has(record.task_id)?'running':'failed';
+   if(view.state==='failed')view.error='已登记定向回修但执行中断，请继续原动作；未将原任务标为完成';
+  }
+  if(view.state==='failed')view.resolved=!record.section_revision&&!record.outline_correction&&!validationMissing&&!(await missingChapterReviews(record,state)).length&&actionSatisfied(state,record);
   return view;
  }
  async tasks(){const result=await business(this.ctx,'tasks');let recovered=false;for(const task of result.tasks)if(task.review_status==='running'){const record=(await this.latestRecord(task.id,'review'))?.record;if(record)recovered=await this.recoverReview(record)||recovered}return recovered?business(this.ctx,'tasks'):result}
@@ -445,6 +465,8 @@ export class BusinessRuntime{
   const record=(await this.latestRecord(tid,kind))?.record;
   if((['guide','promises'].includes(kind)&&state.build_preparation[kind]!=='ready')||(!['guide','promises'].includes(kind)&&(!record||record.input_version!==state.input_versions[kind]||(await this.projection(record)).state!=='completed')))throw new BusinessError(409,{analyse:'解读依据已变化，请重新解读',outline:'目录依据已变化，请重新生成目录',guide:'写作指引依据已变化，请重新生成写作指引',promises:'承诺清单依据已变化，请重新生成关键事实与承诺'}[kind]);
  }
+ async currentAction(tid){return jsonFile(join(actions,tid,'latest.json'))}
+ async requestSectionRevision(tid,session,items,signal){return requestSectionRevision(this,tid,session,items,signal)}
  async action(tid,payload,options={}){
   if(this.workflows.active(tid)&&this.workflows.records.get(tid)?.id!==options.workflowId)throw new BusinessError(409,'项目自动流程正在执行，请先停止');
   this.admit(tid,'操作正在提交，请读取最新状态');
@@ -461,6 +483,28 @@ export class BusinessRuntime{
    if(state.lot&&payload.kind==='discover')throw new BusinessError(409,'包内不再重复分包');
    if(!state.lot&&!['discover','analyse'].includes(payload.kind)&&(!state.lot_candidates||['multiple','uncertain'].includes(state.lot_candidates.kind))&&!(payload.kind==='review'&&state.review.mode==='external'&&!state.lot_candidates))throw new BusinessError(409,'请先确认标项并进入对应标项工作空间');
    if(payload.kind==='analyse'&&!state.lot&&(!state.lot_candidates||['multiple','uncertain'].includes(state.lot_candidates.kind)))throw new BusinessError(409,'请先选择参与包，再进入包内解读');
+   if(payload.resume!==undefined&&typeof payload.resume!=='boolean'||Boolean(payload.resume)!==Boolean(payload.resume_action_id))throw new BusinessError(422,'继续任务须同时提供resume=true和原resume_action_id');
+   if(payload.resume){
+    if(!['body','build','revise'].includes(payload.kind)||!/^([a-f0-9]{64})$/.test(payload.resume_action_id))throw new BusinessError(422,'请选择需要继续的原制作或修订动作');
+    let original=await jsonFile(join(dir,payload.resume_action_id+'.json'));
+    if(!original||original.task_id!==tid||original.kind!==payload.kind)throw new BusinessError(409,'原动作不属于当前项目/包或操作类型');
+    if(payload.input_version!==state.input_versions[payload.kind])throw new BusinessError(409,'操作依据已变化，请读取当前状态后继续');
+    if(payload.sections?.length&&JSON.stringify(payload.sections)!==JSON.stringify(original.sections)||payload.instruction!==undefined&&payload.instruction!==original.instruction||payload.read_only!==undefined&&payload.read_only!==original.read_only)throw new BusinessError(409,'继续任务不能更换原范围、要求或只读权限，请另行明确新操作');
+    // A root request can already be inside revise. Follow its actual durable chain,
+    // rather than copying the old root's unspent repair budget or replaying it.
+    const latest=await this.currentAction(tid),rootId=original.repair_of??original.action_id;
+    if(latest?.repair_of===rootId&&latest.task_id===tid)original=latest;
+    if(original.source_version!==state.input_versions.outline||original.directory_basis!==directoryBasis(state))throw new BusinessError(409,'原任务来源已变化，请核对当前依据后明确新操作');
+    payload={...payload,kind:original.kind,input_version:state.input_versions[original.kind],resume_action_id:original.action_id,sections:original.sections,instruction:original.instruction,read_only:original.read_only,...(original.kind==='outline'?{page_target:state.directory?.content.page_target??null,numbering:state.directory?.content.numbering??'decimal'}:{})};
+    options={...options,resumeOf:original.action_id,continuedActionIds:validationActions(original),repairOf:original.repair_of,outlineRepairCount:original.repair_count,chapterRepairCount:original.chapter_repair_count,repairNext:original.repair_next,revisionItems:original.revision_items,sectionRevision:original.section_revision,pendingOutlineCorrection:original.outline_correction,outlineCorrection:original.correction};
+   }
+   if(options.revisionItems){
+    if(payload.resume)options.revisionItems=options.revisionItems.map(item=>{
+     const section=state.body_sections.find(s=>s.path===item.path);
+     return section?.status==='ready'&&section.input_basis===item.input_basis&&section.validated_action_ids?.includes(payload.resume_action_id)?{...item,content_hash:section.content_hash}:item;
+    });
+    checkRevisionInputs(options.revisionItems,state);
+   }
    await this.freezeAnalysis(tid);
    if(payload.input_version!==state.input_versions[payload.kind])throw new BusinessError(409,'操作依据已变化，请刷新页面后继续');
    let bidderSnapshot;
@@ -473,7 +517,7 @@ export class BusinessRuntime{
    if(payload.kind==='revise'&&!files.has('body/关键事实与承诺.md'))throw new BusinessError(409,'尚未生成关键事实与承诺');
    if(['body','build'].includes(payload.kind)){
     const stale=Object.entries(state.build_preparation).filter(([,status])=>status==='stale').map(([stage])=>stage==='guide'?'写作指引':'关键事实与承诺');
-    if(stale.length&&!(payload.kind==='build'&&(options.workflowId||state.directory_update?.pending)))throw new BusinessError(409,stale.join('、')+'的依据已变化，请在对应页签核对、编辑并保存后继续；已有正文保留');
+    if(stale.length&&!options.repairOf&&!(payload.kind==='build'&&(options.workflowId||state.directory_update?.pending)))throw new BusinessError(409,stale.join('、')+'的依据已变化，请在对应页签核对、编辑并保存后继续；已有正文保留');
    }
    const dependencies={outline:'analyse',guide:'outline',promises:'guide',body:'outline',revise:'promises',build:'outline'};if(dependencies[payload.kind])await this.requireCurrent(tid,dependencies[payload.kind],state);
    let directoryUpdateVersion;
@@ -503,22 +547,29 @@ export class BusinessRuntime{
     if(this.ctx.get('sessionTitle'))await this.ctx.sessionTitle.rename(handle.agent.session,state.task.title);
     const section_paths=payload.kind==='build'?buildSectionPaths(state):state.body_sections.filter(s=>!s.generated_checklist&&sections.some(p=>p.volume===s.volume&&p.title===s.title)).map(s=>s.path);
     const history_before_seq=options.agent?(handle.agent.session.snapshotEvents().findLast(e=>e.type==='turn/start')?.seq??0):handle.agent.session.seq;
-    const record={history_before_seq,action_id:key,start_seq:handle.agent.session.snapshotEvents().length,session_id:sessionId,task_id:tid,kind:payload.kind,read_only:payload.read_only===true,instruction:payload.instruction??'',model,payload_hash:hash,input_version:(await business(this.ctx,'state',{task_id:tid})).input_versions[payload.kind],created_at:Date.now(),sections,section_paths,...(directoryUpdateVersion?{directory_update_version:directoryUpdateVersion}:{}),...(['discover','analyse'].includes(payload.kind)?{analysis_sources:await business(this.ctx,'analysis_source_version',{task_id:tid})}:{}),...(payload.kind==='analyse'?{analysis_document_index:0,analysis_document_saved:false,parallel_analysis:true}:{}),...(['discover','analyse'].includes(payload.kind)?{analysis_before:Object.fromEntries(state.files.map(f=>[f.path,f.hash]))}:{})};
+    const record={...(options.workflowId?{workflow_id:options.workflowId}:{}),...(options.repairOf?{repair_of:options.repairOf}:{}),repair_count:options.outlineRepairCount??0,chapter_repair_count:options.chapterRepairCount??0,...(options.resumeOf?{resume_of:options.resumeOf}:{}),continued_action_ids:options.continuedActionIds??[],...(options.revisionItems?{revision_items:options.revisionItems}:{}),...(options.sectionRevision?{section_revision:options.sectionRevision}:{}),source_version:state.input_versions.outline,directory_basis:directoryBasis(state),authorized_section_paths:payload.kind==='build'&&!directoryUpdateVersion?state.body_sections.filter(s=>!s.generated_checklist).map(s=>s.path):section_paths,...(options.repairNext?{repair_next:options.repairNext}:{}),...(options.outlineCorrection?{correction:options.outlineCorrection}:{}),...(options.pendingOutlineCorrection?{outline_correction:options.pendingOutlineCorrection}:{}),history_before_seq,action_id:key,start_seq:handle.agent.session.snapshotEvents().length,session_id:sessionId,task_id:tid,kind:payload.kind,read_only:payload.read_only===true,instruction:payload.instruction??'',model,payload_hash:hash,input_version:(await business(this.ctx,'state',{task_id:tid})).input_versions[payload.kind],created_at:Date.now(),sections,section_paths,...(directoryUpdateVersion?{directory_update_version:directoryUpdateVersion}:{}),...(['discover','analyse'].includes(payload.kind)?{analysis_sources:await business(this.ctx,'analysis_source_version',{task_id:tid})}:{}),...(payload.kind==='analyse'?{analysis_document_index:0,analysis_document_saved:false,parallel_analysis:true}:{}),...(['discover','analyse'].includes(payload.kind)?{analysis_before:Object.fromEntries(state.files.map(f=>[f.path,f.hash]))}:{})};
+    if(['body','revise','build'].includes(record.kind)){
+     const previousReview=options.resumeOf?await jsonFile(join(dir,options.resumeOf+'.json')):null;
+     record.writer_required_paths=[...new Set([...section_paths,...(previousReview?.writer_required_paths??[])])];
+    }
     await atomic(path,record);await atomic(join(dir,'latest.json'),record);
     if(['discover','analyse'].includes(payload.kind))await recordEvidenceReads(tid,key,{sources:{},coverage:{},invalid:false});
     // 目录调整后没有要写的章节：由程序直接合册，模型只汇报回执。
     let assemblyReceipt;
     if(assembleOnly(record)){try{const value=await business(this.ctx,'tool',{name:'docx_assemble_volume',parameters:{}},{taskId:tid,sessionId,callId:'program-assemble-'+key});assemblyReceipt=typeof value==='string'?value:JSON.stringify(value)}catch(error){assemblyReceipt='[合册失败] '+error.message}}
-    const prompt=nativeToolDiscipline+'\n当前唯一阶段：'+payload.kind+'。只执行本次页面动作；已有其他阶段成果不改变本轮目标。\n'+(record.read_only?readOnlyInstruction:instructions[payload.kind])+(directoryUpdateVersion?'\n本轮按已保存目录增量重新制作。程序已同步未变章节的有效写作准备，只生成本轮允许路径中的新增与重写章节。删空全部子标题的父章必须独立重写，即使已有父正文也须重写。本轮章节全部校验通过后必须调用 docx_assemble_volume 合册：缺口章节已带批注，缺口只作为待处理提示，不阻止发布，也不是跳过合册的理由。节点带「整合要求」或「重写要求」时，先按其同步本章写作指引选材、补登所需事实与承诺，再由写手逐项响应并入要求、落实重写要求。改名、调序、移动及其他未列入范围的章节保留，不执行正文归集或扩大改写范围。缺少本轮新增事实时集中提问，已有确认承诺保留；两份准备就绪后继续本轮写手和合册。':'')+(payload.instruction?'\n本次用户具体要求：'+payload.instruction:'')+(payload.kind==='review'?'\n审核中的招标条款歧义、来源冲突、外部事实或证明不足，直接在报告“需确认”中列出原文依据、影响及尚待确认的范围，继续完整审核，不调用ask_user_question让用户逐项裁决。只有缺少开始审核所必需的文件或无法识别受审对象才提问；修改业务规则或替用户作新的承诺须询问。':'')+'\n页面输入：'+JSON.stringify(payload)+'\n制作状态：'+JSON.stringify(state.build_preparation)+'；目录篇幅：'+JSON.stringify(state.directory?.content.page_target??null)+(bidderSnapshot?'\n已确认投标主体信息（唯一身份依据，仅供本轮明确任务使用，不构成新增填写授权）：'+JSON.stringify(bidderSnapshot)+'。仅在本轮明确要求涉及这些字段时使用已有值，不再次提问；不因快照、缺口或通用技能而扩大任务范围。公司资质与业绩只检索本主体；写作素材全库共用，使用方式遵守当前阶段。':'')+'\n'+(payload.kind==='outline'?'当前工作目录是本项目；只使用 work/、sources/ 或 skills/ 开头的相对路径，禁止拼接项目编号或绝对路径。':taskPathContext(tid))+'\n来源集合以当前任务 work/parse/sources.json 为准。';
+    const prompt=nativeToolDiscipline+(['body','build','revise'].includes(record.kind)?'\n章节操作统一由run_body_writers派发子Agent。完成后主线程必须实际docx_section_read回读各章，再用review_body_results逐章登记modified/satisfied/incomplete及真实位置。不能把采用记录重绑或校验通过当作业务修复完成；无需改动要说明原已满足的证据。所有本轮事项完成后才继续合册；未完成如实报告。':'' )+'\n当前唯一阶段：'+payload.kind+'。只执行本次页面动作；已有其他阶段成果不改变本轮目标。\n'+(record.read_only?readOnlyInstruction:instructions[payload.kind])+(directoryUpdateVersion?'\n本轮按已保存目录增量重新制作。程序已同步未变章节的有效写作准备，只生成本轮允许路径中的新增与重写章节。删空全部子标题的父章必须独立重写，即使已有父正文也须重写。本轮章节全部校验通过后必须调用 docx_assemble_volume 合册：缺口章节已带批注，缺口只作为待处理提示，不阻止发布，也不是跳过合册的理由。节点带「整合要求」或「重写要求」时，先按其同步本章写作指引选材、补登所需事实与承诺，再由写手逐项响应并入要求、落实重写要求。改名、调序、移动及其他未列入范围的章节保留，不执行正文归集或扩大改写范围。新增事实和待补按preparation.md处理，已有确认承诺保留；两份准备就绪后继续本轮写手和合册。':'')+(payload.instruction?'\n本次用户具体要求：'+payload.instruction:'')+(payload.kind==='review'?'\n审核中的招标条款歧义、来源冲突、外部事实或证明不足，直接在报告“需确认”中列出原文依据、影响及尚待确认的范围，继续完整审核，不调用ask_user_question让用户逐项裁决。只有缺少开始审核所必需的文件或无法识别受审对象才提问；修改业务规则或替用户作新的承诺须询问。':'')+'\n页面输入：'+JSON.stringify(payload)+'\n制作状态：'+JSON.stringify(state.build_preparation)+'；目录篇幅：'+JSON.stringify(state.directory?.content.page_target??null)+(bidderSnapshot?'\n已确认投标主体信息（唯一身份依据，仅供本轮明确任务使用，不构成新增填写授权）：'+JSON.stringify(bidderSnapshot)+'。仅在本轮明确要求涉及这些字段时使用已有值，不再次提问；不因快照、缺口或通用技能而扩大任务范围。公司资质与业绩只检索本主体；写作素材全库共用，使用方式遵守当前阶段。':'')+'\n'+(payload.kind==='outline'?'当前工作目录是本项目；只使用 work/、sources/ 或 skills/ 开头的相对路径，禁止拼接项目编号或绝对路径。':taskPathContext(tid))+'\n来源集合以当前任务 work/parse/sources.json 为准。';
     if(payload.kind==='review'){await mkdir(join(cwd,'work/review/runs'),{recursive:true});try{await lstat(join(cwd,'work/review/runs',key.slice(0,16)+'.md'));throw new BusinessError(409,'本轮报告路径已存在，请重新发起审核')}catch(error){if(error.code!=='ENOENT')throw error}}
     const outlineContext=payload.kind==='outline'?await business(this.ctx,'outline_begin',{task_id:tid,action_id:key}):null;
 
     const currentDirectory=state.directory&&!['outline','discover','analyse'].includes(payload.kind)?'\n当前有效投标目录：'+JSON.stringify({contract:'tender.directory/tender-response-docs@1',artifact_id:state.directory.artifact_id,content_seq:state.directory.content_seq})+'。当前上下文已有本版本所需内容则复用；缺失时先用read_artifact的index查看范围，再按section读取当前章节及其依据，必须传索引返回的content_seq、完整册名volume和section_path；不传空册名。只有确需完整全局JSON才用full。人工调整是当前目录依据，不沿用旧标题、顺序、层级。':'';
-   const stageSkill={discover:'document-parse 和 tender-analysis',analyse:'document-parse 和 tender-analysis',outline:'tender-outline',review:'tender-review',guide:'tender-body',promises:'tender-body',body:'tender-body',build:'tender-body',revise:'tender-body'}[payload.kind];const stageHelp=payload.kind==='discover'?'\n无需生成解读，使用检索和原文读取定位包件。':'\n本轮先用 skill 加载 '+stageSkill+'；仅在该技能列出资料时读取 skills/<技能名>/ 下的实际路径，不猜测 references 文件，共享资料位于 skills/_shared/。文件读取使用 read 的 file_path 参数并填写项目相对路径，不传空对象，不拼接绝对路径；write 必须同时传 file_path 和 content。'+(options.workflowId?'本次属于自动流程，阶段完成后由程序进入下一阶段，不提示用户手动启动下一步。':'');const sectionHelp=['build','body','revise'].includes(payload.kind)?'\n读取当前目录时必须使用 read_artifact，contract 必填且固定为 tender.directory/tender-response-docs@1；先调用 {"contract":"tender.directory/tender-response-docs@1","view":"index"}，如需章节再传 contract、view=section、volume 和 section_path。不能把目录成果猜成 work/outline 下的文件。需要提问时 ask_user_question 的 questions 必须是原生数组，例如 {"questions":[{"id":"missing","question":"请确认缺失信息如何处理"}]}；不可把数组转成字符串。\n本轮允许处理的 DOCX 完整路径（逐字复制，必须包含 body/；文件是否存在以状态为准）：'+JSON.stringify(state.body_sections.filter(item=>section_paths.includes(item.path)).map(item=>({path:item.path,title:item.display_title??item.title,volume:item.volume,status:item.status})))+'。不得省略 body/ 或猜测路径。':'';const preparationHelp=['build','body','guide','promises'].includes(payload.kind)?'\n制作准备：生成指引前读取 skills/tender-body/references/guide-format.md。写作指引的准确路径是 work/body/写作指引.md，关键事实与承诺的准确路径是 work/body/关键事实与承诺.md；普通文件工具使用当前项目下的 work/ 相对路径。严格按顺序执行：主线程调用 run_preparation_writer(stage="guide")完成缺失或过时指引，再调用 run_preparation_writer(stage="promises")完成缺失或过时承诺。已有ready准备直接复用。guide单独动作产出指引即结束，不提问；指引缺口按原技能由plan_guide程序登记。user_facts只逐字转交本会话用户已提供的相关事实或要求，不得概括改写。准备子任务按tender-body技能第1步执行本阶段原有细则。工具报告预检阻断时保留所选原件和范围，按回执结束本轮；承诺写手返回需要用户决定的事项时，主线程按写手交回的问题用ask_user_question原样一次提问后停轮，页面答复自动追加到承诺清单并记录。多包承诺仍由主线程用lot_input_context / plan_lot_inputs登记。不要对关键事实与承诺调用 validate_body。每章完成后对其实际正文路径调用 validate_body，全部逐章校验通过再调用 docx_assemble_volume。该工具不会替你创建文件。正文修改唯一使用 edit_docx；先用 docx_section_read 获取实际段落序号和原文，edits 必须传原生数组而非 JSON 字符串；替换示例 {"para":1,"action":"replace","find":"实际原文","text":"新文本"}，插入示例 {"para":1,"action":"insert_after","text":"新段落"}。多节或整本制作调用run_body_writers；若发现实际错选，先用return_guide_material按节退回、重选，再派发本节；资料清单由合册按实际并入内容生成，程序按独立章节派发并在空位补派，主线程不预先建节；页面单节制作可由主线程直接完成。报价相关内容统一不填写、不改写，只注入完整原文并用docx_comment_add请用户后续补充，不发起补充提问；报价空位不列入待答事实，也不作为已确认报价。原文已有的 Word 格式件先省略 markdown 调用 docx_section_create 建空节，再用 docx_source_inject 按目录依据的真实文件名及格式区段行号注入；docx_section_read 后用 edit_docx 只填已确认的必要空位，保留原文条款、表头、列数、合并格和签章栏，缺值保留原空白并加批注。独立格式附件才整文件注入；证明材料插入实际原件。仅用户明确要求创作且指引列为用户授权撰写的章节才用 docx_section_create 传完整 Markdown 正文；目录容器不创建独立正文文件。其他 DOCX 工具的 text 是纯文本。写作指引子任务用guide_candidates列候选并用plan_guide保存，选材按guide-format.md；按材料需求分行，年份逐年对账，技术章至少源二级完整复制。缺料只批注，不默认生成。承诺写手需要用户决定的事项仅放最终回复，按原来主线程会一次用ask_user_question提出的方式列出，保持相同的合并粒度、措辞和id，不要为了交接而逐条拆分或新增问题；没有则说明无需提问。不得把交接格式、子任务身份、流程或交接说明写进关键事实与承诺.md，清单文件的内容和组织沿用原技能规则。承诺清单按实际内容组织Markdown；已有承诺内容由用户修改，模型不得覆盖。答复为待确认时保留缺口，不要将其当成具体承诺；若准备状态为 ready 则直接复用，不能再写或编辑；未就绪的已有清单先读取并保留原文，仅在本轮允许时补充。':'';const lotHelp=state.lot?(['build','body','promises'].includes(payload.kind)?'\n多包专用输入契约优先于通用承诺写法：指引ready后调用lot_input_context，依据本包真实目录、模板空位和原文，按实际章节逐批调用plan_lot_inputs追加未登记事项；工具返回remaining时继续登记。最终覆盖全部slots及每章section_decisions，完整前不能提问或写正文。模板外正文所需的缺失事实也登记。相同事实或生成规则合并多个slot；序号、成稿定位和基于真实事实生成的响应说明使用derived，填写rule和depends_on（本清单事实id或实际body路径），这是生成规则而非已确认事实，不向用户追问页码；条件性填写依赖相应用户事实，缺失企业证明、人员及履约承诺不能归为derived跳过；报价空位原位保留，仅加Word批注，不提问、不阻断制作。section_decisions包含所有章节（含无slot章节）。按当前实际已确认bidder快照路径预填主体，原文已有客观事实用source逐字片段；采购限价、评分门槛不是我方报价或已承诺值。不得猜税率、报价、团队、项目日期或企业资质。无固定业务字段表，每份文件独立判断。工具生成关键事实与承诺，不能write/edit。pending非空必须用ask_user_question逐项提问，questions.id逐字等于pending.id；每项优先自由填写具体值，也可提供暂不提供选项；不能将确认填写这种操作选项当实际事实，然后立即结束本轮。页面答复由程序记入文档并记录ready，返回后读取build_preparation复用；不得从聊天自由改写或把待确认标成ready。required事实待补时继续等待，非必需事实明确待补仅按缺口处理。只在lot_inputs.ok=true后派发写手或写正文。':'' ):'';const stagePrompt=assembleOnly(record)?'当前唯一阶段：build。本轮按已保存目录增量重新制作，没有新增或重写的章节，程序已直接合册。请依据以下回执如实说明草稿或发布结果、仍有的阻断和待处理缺口，然后结束本轮，不调用工具：\n'+assemblyReceipt:payload.kind==='analyse'?'本轮只调用 run_parallel_analysis 工具。该工具由程序安排两个解读 Agent，处理完成或报错后立即结束本轮，不自行写入、不调用其他工具。':payload.kind==='discover'?await analysisTopicPrompt(record,state):(payload.kind==='review'?prompt+'\n审查阶段只使用当前可见工具，写入报告后直接结束；不要调用 update_task_progress、docx 写入工具或 ooo_bidpliot_read。tender-review 只有 SKILL.md，没有 references/ 目录，不要猜测审查清单文件。\n本轮只调用save_review_report提交完整content_md，业务列自由组织，最后两列为招标依据、投标依据，填写来源编号和行号，如d1L12或d1L12-L15，多个用中文分号分隔，程序换为真实文件名及行号。全部表在前、说明在后，保存位置由程序绑定；不使用write/edit或历史报告路径。\n平台解读是否针对当前来源有效：'+(state.analysis_current?'是':'否，不能依赖既有解读，请以本轮原文为准'):outlineContext?prompt+'\n本轮目录输入：'+JSON.stringify(outlineContext):prompt)+stageHelp+sectionHelp+preparationHelp+(payload.kind==='discover'?'\n检索所有来源的包件线索，阅读上下文，调用identify_lots登记结果；不生成结构解读。':'')+(state.lot?'\n本次唯一投标标项：'+state.lot.label+'。八份解读、目录、正文及审查仅针对该包。每份解读标题标明本包名称，提取公共要求和本包专属要求，标注适用范围；不得混入其他包的资格、分值、服务或报价要求。共享原文仍须回查，不能把父项目解读当成本包成果。不调用identify_lots重新划包。':'')+lotHelp+currentDirectory+(['analyse'].includes(payload.kind)?'\n本轮生成前约束：依据填写来源编号与实际行号，如d1L12或d1L12-L15；后台绑定实际版本和整行。按一份主题完成取证与写入，再进入下一份。未明确/未检出事项和页面来源角色放全部表格后的说明，不硬配项目概况id。有勾选项时仅采用实际选中分支及其附属条件；价格锁定期不能写成响应有效期。评分明细置于方法概述之前；所有实际评分项完整保留，混合多包一行不得因他包分支而整行略过，先修正全部排除范围。标题/纯表头仅作导航，不作为具体义务、数值或否决后果的依据；回读实际业务行。商务技术要求必须纳入已选可读全文分散出现的源代码/软件代码、知识产权、驻场、赔偿全部实际条款，不限需求章或合同模板。无命中结论限实际检查范围。主文嵌入的独立文件不展开、不解读、不自动追问，用户另行上传并选为补充来源后才纳入；直接可读的附件章节仍包含。合同模板及正文相关要求按实际文件完整处理。':'')+'\n阶段交接：页面回答已自动送达时直接使用，不要再调用 ooo_bidpliot_answer 提交相同答复，也不要重复启动当前阶段。用户原始消息和问答保留；旧阶段工具执行记录按路径归档，不能把旧结论当作当前证据。八份解读及用户裁决以work/analysis/下的现行文件（含clarifications.md）为准；主体、目录和制作承诺使用当前版本，完整引用须回查work/parse/原文。正文、准备文件及现有质量校验按本阶段技能读取执行。';
-    record.prompt=stagePrompt;await this.updateRecord(record,{prompt:stagePrompt});await this.syncStageTools(handle.agent,record);
+   const stageSkill={discover:'document-parse 和 tender-analysis',analyse:'document-parse 和 tender-analysis',outline:'tender-outline',review:'tender-review',guide:'tender-body',promises:'tender-body',body:'tender-body',build:'tender-body',revise:'tender-body'}[payload.kind];const stageHelp=payload.kind==='discover'?'\n无需生成解读，使用检索和原文读取定位包件。':'\n本轮先用 skill 加载 '+stageSkill+'；仅在该技能列出资料时读取 skills/<技能名>/ 下的实际路径，不猜测 references 文件，共享资料位于 skills/_shared/。文件读取使用 read 的 file_path 参数并填写项目相对路径，不传空对象，不拼接绝对路径；write 必须同时传 file_path 和 content。'+(options.workflowId?'本次属于自动流程，阶段完成后由程序进入下一阶段，不提示用户手动启动下一步。':'');const sectionHelp=['build','body','revise'].includes(payload.kind)?'\n读取当前目录时必须使用 read_artifact，contract 必填且固定为 tender.directory/tender-response-docs@1；先调用 {"contract":"tender.directory/tender-response-docs@1","view":"index"}，如需章节再传 contract、view=section、volume 和 section_path。不能把目录成果猜成 work/outline 下的文件。需要提问时 ask_user_question仅用于授权范围外的具体决策，不能询问用户来替代原文解读；questions必须是原生对象数组。\n本轮允许处理的 DOCX 完整路径（逐字复制，必须包含 body/；文件是否存在以状态为准）：'+JSON.stringify(state.body_sections.filter(item=>section_paths.includes(item.path)).map(item=>({path:item.path,title:item.display_title??item.title,volume:item.volume,status:item.status})))+'。不得省略 body/ 或猜测路径。':'';const preparationHelp=['build','body','guide','promises'].includes(payload.kind)?'\n制作准备：生成指引前读取 skills/tender-body/references/guide-format.md。写作指引的准确路径是 work/body/写作指引.md，关键事实与承诺的准确路径是 work/body/关键事实与承诺.md；普通文件工具使用当前项目下的 work/ 相对路径。严格按顺序执行：主线程调用 run_preparation_writer(stage="guide")完成缺失或过时指引，再调用 run_preparation_writer(stage="promises")完成缺失或过时承诺。已有ready准备直接复用。guide单独动作产出指引即结束，不提问；指引缺口按原技能由plan_guide程序登记。本轮用户原话和原始要求由程序直接下发，不让模型转述或冒充新增确认。准备子任务按tender-body技能第1步执行本阶段原有细则。工具报告预检阻断时保留所选原件和范围，按回执结束本轮；承诺写手返回后主线程复核事实及逐章批注待办，人员、承诺、偏离按默认响应与Word批注处理，不单独询问；只有精读原件后仍无法解决、既有授权未覆盖的真实冲突或互斥选择才集中提问，真实答复自动记入清单。多包承诺仍由主线程用lot_input_context / plan_lot_inputs登记。不要对关键事实与承诺调用 validate_body。每章完成后对其实际正文路径调用 validate_body；只有完整build在全部所需事项处理后调用docx_assemble_volume，单独body或revise不合册。该工具不会替你创建文件。正文修改唯一使用 edit_docx；先用 docx_section_read 获取实际段落序号和原文，edits 必须传原生数组而非 JSON 字符串；替换示例 {"para":1,"action":"replace","find":"实际原文","text":"新文本"}，插入示例 {"para":1,"action":"insert_after","text":"新段落"}。正文生成（含单节）与整本制作统一调用run_body_writers；若发现实际错选，先用return_guide_material按节退回、重选，再派发本节；资料清单由合册按实际并入内容生成，程序按独立章节派发并在空位补派，主线程不预先建节；单节也由同一正文写手处理；主线程不绕过本章准备直接写正文，局部修订沿revise原范围执行。报价相关内容统一不填写、不改写，只注入完整原文并用docx_comment_add请用户后续补充，不发起补充提问；报价空位不列入待答事实，也不作为已确认报价。原文已有的 Word 格式件先省略 markdown 调用 docx_section_create 建空节，再用 docx_source_inject 按目录依据的真实文件名及格式区段行号注入；docx_section_read 后用 edit_docx 只填已确认的必要空位，保留原文条款、表头、列数、合并格和签章栏，缺值保留原空白并加批注。独立格式附件才整文件注入；证明材料插入实际原件。仅用户明确要求创作且指引列为用户授权撰写的章节才用 docx_section_create 传完整 Markdown 正文；目录容器不创建独立正文文件。其他 DOCX 工具的 text 是纯文本。写作指引子任务用guide_candidates列候选并用plan_guide保存，选材按guide-format.md；按材料需求分行，年份逐年对账，技术章至少源二级完整复制。缺料只批注，不默认生成。承诺写手先精读匹配资料，记录已知事实、默认响应和逐章Word批注待办；仅授权范围外的具体决策交回主线程，人员、服务承诺、偏离和缺料不交回问卷。不得把交接格式、子任务身份、流程或交接说明写进关键事实与承诺.md，清单文件的内容和组织沿用原技能规则。承诺清单按实际内容组织Markdown；真实用户值保留，机器错误缺口追加带出处的更正并明确旧项失效。答复为待确认时保留缺口，不要将其当成具体承诺；若准备状态为 ready 且无新事实或具体纠错线索则直接复用；发现漏读或错误缺口时，用run_preparation_writer(stage="promises",correction="具体问题及出处")定向追加更正，保留既有确认值；未就绪的已有清单先读取并保留原文，仅在本轮允许时补充。':'';const lotHelp=state.lot?(['build','body','promises'].includes(payload.kind)?'\n多包专用输入契约优先于通用承诺写法：指引ready后调用lot_input_context，依据本包真实目录、模板空位和原文，按实际章节逐批调用plan_lot_inputs追加未登记事项；工具返回remaining时继续登记。最终覆盖全部slots及每章section_decisions，完整前不能提问或写正文。模板外正文所需的缺失事实也登记。相同事实或生成规则合并多个slot；序号、成稿定位和基于真实事实生成的响应说明使用derived，填写rule和depends_on（本清单事实id或实际body路径），这是生成规则而非已确认事实，不向用户追问页码；条件性填写按真实来源登记；人员匹配和服务承诺、偏离采用默认响应或批注待补，不编造企业能力；报价空位原位保留，仅加Word批注，不提问、不阻断制作。section_decisions包含所有章节（含无slot章节）。按当前实际已确认bidder快照路径预填主体，原文已有客观事实用source逐字片段；采购限价、评分门槛不是我方报价或已承诺值。不得猜税率、报价、团队、项目日期或企业资质。无固定业务字段表，每份文件独立判断。工具生成关键事实与承诺，不能write/edit。pending非空必须用ask_user_question逐项提问，questions.id逐字等于pending.id；每项优先自由填写具体值，也可提供暂不提供选项；不能将确认填写这种操作选项当实际事实，然后立即结束本轮。页面答复由程序记入文档并记录ready，返回后读取build_preparation复用；不得从聊天自由改写或把待确认标成ready。批注待补即使required也不阻断正文；只有origin=input且仍待答的授权范围外具体决策才等待。只在lot_inputs.ok=true后派发写手或写正文。':'' ):'';const stagePrompt=assembleOnly(record)?'当前唯一阶段：build。本轮按已保存目录增量重新制作，没有新增或重写的章节，程序已直接合册。请依据以下回执如实说明草稿或发布结果、仍有的阻断和待处理缺口，然后结束本轮，不调用工具：\n'+assemblyReceipt:payload.kind==='analyse'?'本轮只调用 run_parallel_analysis 工具。该工具由程序安排两个解读 Agent，处理完成或报错后立即结束本轮，不自行写入、不调用其他工具。':payload.kind==='discover'?await analysisTopicPrompt(record,state):(payload.kind==='review'?prompt+'\n审查阶段只使用当前可见工具，写入报告后直接结束；不要调用 update_task_progress、docx 写入工具或 ooo_bidpliot_read。tender-review 只有 SKILL.md，没有 references/ 目录，不要猜测审查清单文件。\n本轮只调用save_review_report提交完整content_md，业务列自由组织，最后两列为招标依据、投标依据，填写来源编号和行号，如d1L12或d1L12-L15，多个用中文分号分隔，程序换为真实文件名及行号。全部表在前、说明在后，保存位置由程序绑定；不使用write/edit或历史报告路径。\n平台解读是否针对当前来源有效：'+(state.analysis_current?'是':'否，不能依赖既有解读，请以本轮原文为准'):outlineContext?prompt+'\n本轮目录输入：'+JSON.stringify(outlineContext)+(record.correction?'\n本轮程序转交的定向回修（原文纠错线索，不是用户新决定）：'+record.correction+'。核对原文后完整重新登记items与structure及编排，不直接复用旧compilation；保留未涉及内容和真实用户决定。':''):prompt)+stageHelp+sectionHelp+preparationHelp+(payload.kind==='discover'?'\n检索所有来源的包件线索，阅读上下文，调用identify_lots登记结果；不生成结构解读。':'')+(state.lot?'\n本次唯一投标标项：'+state.lot.label+'。八份解读、目录、正文及审查仅针对该包。每份解读标题标明本包名称，提取公共要求和本包专属要求，标注适用范围；不得混入其他包的资格、分值、服务或报价要求。共享原文仍须回查，不能把父项目解读当成本包成果。不调用identify_lots重新划包。':'')+lotHelp+currentDirectory+(['analyse'].includes(payload.kind)?'\n本轮生成前约束：依据填写来源编号与实际行号，如d1L12或d1L12-L15；后台绑定实际版本和整行。按一份主题完成取证与写入，再进入下一份。未明确/未检出事项和页面来源角色放全部表格后的说明，不硬配项目概况id。有勾选项时仅采用实际选中分支及其附属条件；价格锁定期不能写成响应有效期。评分明细置于方法概述之前；所有实际评分项完整保留，混合多包一行不得因他包分支而整行略过，先修正全部排除范围。标题/纯表头仅作导航，不作为具体义务、数值或否决后果的依据；回读实际业务行。商务技术要求必须纳入已选可读全文分散出现的源代码/软件代码、知识产权、驻场、赔偿全部实际条款，不限需求章或合同模板。无命中结论限实际检查范围。主文嵌入的独立文件不展开、不解读、不自动追问，用户另行上传并选为补充来源后才纳入；直接可读的附件章节仍包含。合同模板及正文相关要求按实际文件完整处理。':'')+'\n阶段交接：页面回答已自动送达时直接使用，不要再调用 ooo_bidpliot_answer 提交相同答复，也不要重复启动当前阶段。用户原始消息和问答保留；旧阶段工具执行记录按路径归档，不能把旧结论当作当前证据。八份解读及用户裁决以work/analysis/下的现行文件（含clarifications.md）为准；主体、目录和制作承诺使用当前版本，完整引用须回查work/parse/原文。正文、准备文件及现有质量校验按本阶段技能读取执行。';
+    const operationHelp=payload.kind==='body'?(record.resume_of?'\n本轮继续原生成任务，仅补尚未完成项；本链已完成章节复用，不重新生成。':'\n本轮是明确的所选章节生成任务；没有附加文字也执行，已有章按本轮要求重新制作，不能仅校验旧稿就声称已重新生成。内容无需变化时如实汇报核验复用，不为制造修改时间改字。'):'';
+    const correctionHelp=record.revision_items?'\n本轮为系统交回的定向修订，逐章映射如下（不是用户新增事实）。仅将各章自身事项通过run_body_writers交给子Agent，主线程回读核对，保持原任务范围，不直接写入或合册：'+JSON.stringify(record.revision_items):'';
+    record.prompt=stagePrompt+operationHelp+correctionHelp;
+await this.updateRecord(record,{prompt:record.prompt});await this.syncStageTools(handle.agent,record);
     if(options.workflowId&&this.workflows.records.get(tid)?.state!=='running')throw new BusinessError(409,'自动流程已停止，未启动本阶段');
-    if(!options.agent)handle.agent.followup(createUserMessage({content:[{type:'text',text:stagePrompt}],source:{kind:'ooo-bidpliot-stage',stage:payload.kind,actionId:key,userInstruction:payload.instruction??''}}));
-    this.track(handle,tid,key);return {session_id:sessionId,action_id:key,instructions:stagePrompt,replayed:false};
+    if(!options.agent)handle.agent.followup(createUserMessage({content:[{type:'text',text:record.prompt}],source:{kind:'ooo-bidpliot-stage',stage:payload.kind,actionId:key,userInstruction:payload.instruction??''}}));
+    this.track(handle,tid,key);return {session_id:sessionId,action_id:key,instructions:record.prompt,replayed:false};
    }catch(e){await unlink(join(locks,tid)).catch(()=>{});await unlink(path).catch(()=>{});if(previous)await atomic(join(dir,'latest.json'),previous);else await unlink(join(dir,'latest.json')).catch(()=>{});throw e}
   }finally{this.release(tid)}
  }
@@ -527,7 +578,7 @@ export class BusinessRuntime{
  async writeReviewState(record,finished_state,review_error){await this.updateRecord(record,{finished_state,review_error})}
  async verifyCompleted(tid){
   const record=await jsonFile(join(actions,tid,'latest.json'));
-  if(record?.outcome?.state==='completed'&&['outline','guide','promises','body','revise','build'].includes(record.kind)&&(await this.projection(record)).state==='completed')await this.updateRecord(record,{verified_completed_at:Date.now()});
+  if(!record?.section_revision&&!record?.outline_correction&&record?.outcome?.state==='completed'&&['outline','guide','promises','body','revise','build'].includes(record.kind)&&(await this.projection(record)).state==='completed')await this.updateRecord(record,{verified_completed_at:Date.now()});
  }
  async finishReview(record,handle){let finished=this.executionView(record,handle.agent).state;let review_error;if(finished==='completed'&&!record.stopped_at){try{await business(this.ctx,'review_finish',{task_id:record.task_id,session_id:record.session_id})}catch(error){finished='failed';review_error=error.message}}await this.writeReviewState(record,finished,review_error)}
  async recoverReview(record){if(record.finished_state||this.settling.has(record.task_id))return false;const handle=await this.handle(record);if(handle.agent.status==='running')return false;await this.finishReview(record,handle);return true}
@@ -554,16 +605,67 @@ export class BusinessRuntime{
    record=await jsonFile(join(actions,tid,'latest.json'));
    if(record.kind==='review')await this.finishReview(record,handle);
    if(record.kind==='analyse')await this.freezeAnalysis(tid,record.session_id);
-   if(['guide','promises'].includes(record.kind)&&this.executionView(record,handle.agent).state==='completed'){
+   if(!record.outline_correction&&['guide','promises'].includes(record.kind)&&this.executionView(record,handle.agent).state==='completed'){
     try{await business(this.ctx,'record_preparation',{task_id:tid,stage:record.kind,session_id:record.session_id})}catch(error){await this.preparationProblem(tid,record.session_id,error.message)}
    }
    record=await jsonFile(join(actions,tid,'latest.json'));
    if(record?.action_id===actionId){await this.verifyCompleted(tid);const projected=await this.projection(record);if(projected.state!=='needs_input')await this.applyStageTools(handle.agent,undefined);return projected}
   }).catch(e=>{console.error('ooo-bidpliot execution persistence:',e.message)}).finally(async()=>{
    await unlink(join(locks,tid)).catch(()=>{});
-   if(this.settling.get(tid)===done){this.settling.delete(tid);this.executionOwners.delete(tid)}
+   if(this.settling.get(tid)===settlement){this.settling.delete(tid);this.executionOwners.delete(tid)}
   });
-  this.settling.set(tid,done);
+  const settlement=done.then(async view=>{
+   const record=await jsonFile(join(actions,tid,'latest.json'));
+   if(record?.action_id!==actionId)return view;
+   return this.continuePreparationRepair(record,view);
+  });
+  this.settling.set(tid,settlement);
+ }
+
+ async continuePreparationRepair(record,view){
+  const rootAction=record.repair_of??record.action_id;
+  const result=value=>({...value,...(record.repair_of?{repair_of:rootAction}:{})});
+  if(!view||this.closed||record.stopped_at||['stopped','needs_input'].includes(view.state))return result(view);
+  if(record.preparation_error)return result({...view,state:'failed',error:record.preparation_error});
+  const workflow=record.workflow_id?await this.workflows.snapshot(record.task_id):null;
+  if(workflow?.state==='stopped')return result({...view,state:'stopped'});
+  let next=record.repair_next,outlineCount=record.repair_count??0,chapterCount=record.chapter_repair_count??0;
+  const resume=()=>({kind:record.kind,sections:record.sections??[],instruction:record.instruction,resumeOf:record.action_id,completedActions:validationActions(record),...(record.revision_items?{items:record.revision_items}:{})});
+  if(record.outline_correction){
+   if(outlineCount)return this.repairFailed(record,view,'本轮定向目录回修后仍有未解决事项：'+record.outline_correction);
+   outlineCount++;
+   const original=resume();
+   next={kind:'outline',correction:record.outline_correction,next:record.kind==='revise'?{kind:'guide',next:{kind:'promises',next:original}}:['body','promises'].includes(record.kind)?{kind:'guide',next:original}:original};
+  }else if(record.section_revision){
+   if(chapterCount)return this.repairFailed(record,view,'本轮集中正文修订后仍有问题，未自动循环');
+   chapterCount++;
+   const state=await this.state(record.task_id);
+   try{checkRevisionInputs(record.section_revision.items,state)}catch(error){return this.repairFailed(record,view,error.message)}
+   next={kind:'revise',items:record.section_revision.items,
+    sections:record.section_revision.items.map(item=>{const section=state.body_sections.find(s=>s.path===item.path);return {volume:section.volume,title:section.title}}),
+    instruction:'按逐章修订请求处理指定现稿，修改后回读并逐章校验，保留其他内容；不重新生成或合册。',next:resume()};
+  }else if(view.state!=='completed'||!next)return result(view);
+  const state=await this.state(record.task_id);
+  const payload={kind:next.kind,request_id:rootAction+':repair:'+outlineCount+':'+chapterCount+':'+next.kind,input_version:state.input_versions[next.kind],
+   ...(next.kind==='outline'?{page_target:state.directory?.content.page_target??null,numbering:state.directory?.content.numbering??'decimal'}:{}),
+   ...(next.sections?{sections:next.sections}:{}),...(next.instruction?{instruction:next.instruction}:{})};
+  try{
+   const latest=await this.currentAction(record.task_id);
+   if(latest?.action_id!==record.action_id||latest.stopped_at)return result({...view,state:'stopped'});
+   if(next.kind==='revise'&&next.items)next.items=next.items.map(item=>{
+    const section=state.body_sections.find(s=>s.path===item.path);
+    if(!section?.content_hash||section.content_hash!==item.content_hash)throw new BusinessError(409,'上游回修期间原稿已变化，请核对所选章节：'+item.path);
+    return {...item,input_basis:section.input_basis};
+   });
+   await this.action(record.task_id,payload,{workflowId:record.workflow_id,repairOf:rootAction,repairNext:next.next,outlineCorrection:next.correction,
+    outlineRepairCount:outlineCount,chapterRepairCount:chapterCount,revisionItems:next.items,resumeOf:next.resumeOf,
+    continuedActionIds:next.resumeOf?[...new Set([...(next.completedActions??[]),...validationActions(record)])]:[]});
+   return {...await this.settling.get(record.task_id),repair_of:rootAction};
+  }catch(error){return this.repairFailed(record,view,'定向回修继续失败：'+error.message)}
+ }
+ async repairFailed(record,view,error){
+  await this.updateRecord(record,{preparation_error:error});
+  return {...view,state:'failed',error,repair_of:record.repair_of??record.action_id};
  }
 
  async stop(tid,sessionId,actionId){const dir=join(actions,tid),record=await jsonFile(join(dir,'latest.json'));if(record?.session_id!==sessionId||(actionId&&record.action_id!==actionId))throw new BusinessError(409,'当前执行已变化');const handle=await this.handle(record);record.stopped_at=Date.now();await this.updateRecord(record,{stopped_at:record.stopped_at});handle.agent.cancel({kind:'user'});await handle.agent.whenIdle();await this.ctx.sessions.flush(handle.agent.session);await this.settling.get(tid);await this.freezeAnalysis(tid,sessionId);await unlink(join(locks,tid)).catch(()=>{});return {ok:true}}

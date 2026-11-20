@@ -12,7 +12,7 @@ from app import document
 from app.work_paths import normalize_work_path
 ROUTES=json.loads((Path(__file__).parent/'app/services/routes.json').read_text())
 TOOL_MAP={f.__name__:f for f in TOOLS}
-SECTION_WRITES={'docx_section_create','edit_docx','docx_material_inject','docx_source_inject','docx_image_insert','docx_comment_add','docx_diagram_insert','docx_html_figure'}
+SECTION_WRITES={'docx_section_create','edit_docx','docx_material_inject','docx_source_inject','docx_source_replace','docx_image_insert','docx_comment_add','docx_diagram_insert','docx_html_figure'}
 
 def tool_model(name):
     f=TOOL_MAP[name];signature=inspect.signature(f);hints=typing.get_type_hints(f, include_extras=True)
@@ -78,9 +78,9 @@ async def dispatch():
     if op=='review_documents':return review.prepared_documents(args['task_id'])
     if op=='review_evidence_index':return list(review.evidence_documents(args['task_id']).values())
     if op=='review_save':
-        from app.services.report_markdown import model_markdown
+        from app.services.report_markdown import review_markdown
         from app.services.source_evidence import documents
-        return review.save(args['task_id'],args['session_id'],model_markdown(args['content_md'],'review',documents(args['task_id'],'review')))
+        return review.save(args['task_id'],args['session_id'],review_markdown(args['content_md'],documents(args['task_id'],'review')))
     if op=='source_documents':
         from app.services.source_evidence import selected_documents
         return selected_documents(args['task_id'],args['session_id'])
@@ -194,9 +194,17 @@ async def dispatch():
         parameters = tool_model(args['name']).model_validate(args.get('parameters', {}), strict=True).model_dump()
         from app.services import source_usage
         consumed_sources = source_usage.capture(request['task_id'], parameters.pop('source_files')) if args['name'] in SECTION_WRITES else []
-        if args['name'] in ('docx_source_inject', 'docx_image_insert'):
-            raw = parameters.get('source') if args['name'] == 'docx_source_inject' else parameters.get('image', '')
-            if raw and (args['name'] == 'docx_source_inject' or raw.startswith('sources/')):
+        if args['name'] in ('docx_source_inject', 'docx_source_replace', 'docx_image_insert'):
+            if args['name'] in ('docx_source_inject', 'docx_source_replace'):
+                from app.services import source_insertions
+                item = next((item for item in source_insertions.items(request['task_id'], parameters['dest'])
+                             if item['id'] == parameters['item_id']), None)
+                if item is None:
+                    raise ValueError('当前台账插入项不存在，请刷新指引')
+                raw = item['source']
+            else:
+                raw = parameters.get('image', '')
+            if raw and (args['name'] in ('docx_source_inject', 'docx_source_replace') or raw.startswith('sources/')):
                 consumed_sources += source_usage.capture(request['task_id'], [raw.replace('\\', '/').rsplit('/', 1)[-1]])
         writes_section = args['name'] in SECTION_WRITES
         if writes_section:
@@ -250,27 +258,21 @@ async def dispatch():
         return {'result':result}
     if op=='dispatch_context':
         from app import dispatch_enrich
-        return dispatch_enrich.body_dispatch(args.get('description',''),request['task_id'],args.get('section_path'))
-    if op=='write_proof_section':
-        from app.services import proof_section
-        tool_context()
-        return proof_section.write(request['task_id'], request['session_id'], args['path'])
+        return dispatch_enrich.body_dispatch(args.get('description',''),request['task_id'],args.get('section_path'),args.get('operation'))
+    if op=='template_replacement_inputs':
+        from app.services import source_insertions
+        from app.tools.docx_ops import original_usage
+        from docx import Document
+        path=args['path']
+        target=artifact_store.work_dir(request['task_id'])/path
+        return {'items':source_insertions.items(request['task_id'],path),
+                'original_keys':list(original_usage(Document(str(target))))}
     if op=='body_writer_inputs':
         from app.services import lot_inputs, lots
         tid = args['task_id']
         versions = page_flow.input_versions(tid)
         snapshot = build_state.snapshot(tid, versions)
-        dependencies = {}
-        if lots.metadata(tid):
-            inputs = lot_inputs.context(tid)
-            slots = {slot['id']: slot['section'] for slot in inputs['slots']}
-            for field in inputs['registered']['fields']:
-                if field['origin'] != 'derived':
-                    continue
-                targets = {slots[s] for s in field['slot_ids'] if s in slots}
-                for target in targets:
-                    dependencies.setdefault(target, []).extend(
-                        path for path in field.get('depends_on', []) if path.startswith('body/') and path != target)
+        dependencies = lot_inputs.section_dependencies(tid)
         return {'sections': snapshot['body_sections'], 'preparation': snapshot['build_preparation'],
                 'basis': [versions['guide'], versions['promises']], 'dependencies': dependencies}
     if op=='render_pending':

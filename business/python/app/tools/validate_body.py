@@ -223,24 +223,12 @@ def _validate_body_global(body_dir: Path) -> str:
     return '\n'.join([head, *errors, *[f'⚠️ {m}' for m in result['warnings']]])
 
 def validate_body(section: str, block_ids: list[str] | None=None) -> str:
-    """机器校验正文产物：逐章选材计划、实际原件/整章完整性及节间查重。
+    """查看正文或写作指引的技术状态及业务提示，不强制逐章调用。
 
-    可传 section="body/写作指引.md" 核对已保存指引的目录覆盖、材料、范围及年度；选材用 plan_guide 提交。写完一节
-    正文后传该节路径与使用计划选用的素材块 id
-    （docx 节按接受全部修订后的终稿视角校验，docx_comment_add 落的待办批注清点进
-    收尾点名、内联占位判不过；定位段落为 P 段号、表格行为 T 行号）；
-    整本收尾传 section="body"（目录）检查节间疑似重复；承诺内容由模型读取，不做程序语义比对。
-    [校验通过] 才算该节完成；[校验未通过] 逐条给出
-    「文件:行号 现状→修复」。本轮写作范围内的就绪稿件复核失败会退回待校验，
-    已有正文与旧合稿保留；所需章节全部通过才算阶段完成。内容检查不重写DOCX。
-    明确选定的局部修订范围内，核对当前依据后通过校验可登记核验保留，
-    无需为完成状态虚构文字修改；普通检查不刷新过期依据。
-    Args:
-        section: work/ 下的相对路径（如 body/写作指引.md、body/技术部分/3.1
-                 项目理解.docx）；传 "body" 触发全局承诺比对
-        block_ids: 本节使用计划选用的素材块 id（blk_…，search_references 的
-                   evidence 里带；只注入了块内区间时写 blk_…:L起-L止 按区间算
-                   使用率；校验指引与全局模式时忽略）
+    section 使用相对 work/ 路径；传 body 查看全局重复提示。
+    DOCX 内容、原件采用和待办问题仅提示，文件必须实际存在且可读取。
+    当前写作范围内可通过检查登记未修改的旧稿；不扩展修改授权。
+    block_ids 可填本节实际采用的素材块 ID。
     """
     try:
         ctx = runctx.current_run()
@@ -298,7 +286,7 @@ def validate_docx_file(p: Path, block_ids: list[str] | None = None, section_titl
         issues = [] if has_original else ['报价章节尚未保留原文格式；请注入原文，不填写报价内容']
         if not notes:
             issues.append('报价原文须有 Word 批注，请用户后续自行补充；不发起补充提问')
-        return adoption + issues, ['报价字段不进行内容或完整性验收，不因未填写金额、税率、发票等阻断制作；保留原文及批注。'], notes
+        return [], adoption + issues + ['报价字段不进行内容或完整性验收，不因未填写金额、税率、发票等阻断制作；保留原文及批注。'], notes
     effective_blocks = list(dict.fromkeys(material_usage(doc) + planned_blocks + (block_ids or [])))
     issues, warnings, notes = _validate_section([t for _, t in labeled], effective_blocks, labels=[lbl for lbl, _ in labeled])
     if (labeled and not any(t.strip() and t.strip() not in {p.stem, section_title} for _, t in labeled)
@@ -336,4 +324,4 @@ def validate_docx_file(p: Path, block_ids: list[str] | None = None, section_titl
     if numbered_paras:
         shown = '、'.join((f'P{x}' for x in numbered_paras[:6])) + ('…' if len(numbered_paras) > 6 else '')
         notes.append(f'〔自动编号〕{len(numbered_paras)} 个标题段带自动编号（{shown}）——素材拷入残留，整本会渲染素材内部层级号（合册会自动剥除）；无需处理，继续写作即可')
-    return adoption + issues, warnings, notes
+    return [], adoption + issues + warnings, notes

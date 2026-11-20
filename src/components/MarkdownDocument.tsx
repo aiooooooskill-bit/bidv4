@@ -60,7 +60,7 @@ function lineCitations(options:{onEvidence:boolean;sourceNames:string[]}){return
  walk(tree);
 }}
 
-export interface EvidenceBinding {line:number;column:number;paragraph_hash?:string;references:Array<{id:string;citation:string;start:number;end:number}>}
+export interface EvidenceBinding {line:number;column:number;paragraph_hash?:string;unresolved?:string[];references:Array<{id:string;citation:string;start:number;end:number}>}
 function boundCitations(options:{bindings:EvidenceBinding[]}){return(tree:Root)=>{
  const links=(bound:EvidenceBinding):PhrasingContent[]=>bound.references.flatMap((ref,index)=>{
   const link:PhrasingContent={type:'link',url:evidenceLink+ref.id,title:ref.citation,children:[{type:'text',value:`依据 L${ref.start}${ref.start===ref.end?'':`–L${ref.end}`}`}]};
@@ -69,11 +69,11 @@ function boundCitations(options:{bindings:EvidenceBinding[]}){return(tree:Root)=
  const walk=(node:any)=>{
   if(node.type==='table')for(const row of node.children.slice(1))for(const [column,cell] of row.children.entries()){
    const bound=options.bindings.find(b=>!b.paragraph_hash&&b.line===cell.position?.start.line&&b.column===column);
-   if(bound)cell.children=links(bound);
+   if(bound){const pending=bound.unresolved??[];cell.children.push({type:'break'},...links(bound),...(pending.length?[{type:'text' as const,value:' 引用待定位：'+pending.join('；')}]:[]));}
   }
   if(node.type==='paragraph'){
    const bound=options.bindings.find(b=>b.paragraph_hash&&b.line===node.position?.start.line);
-   if(bound)node.children.push({type:'text',value:' '},...links(bound));
+   if(bound)node.children.push({type:'text',value:' '},...links(bound),...((bound.unresolved??[]).length?[{type:'text' as const,value:' 引用待定位：'+bound.unresolved!.join('；')}]:[]));
   }
   node.children?.forEach(walk);
  };walk(tree);

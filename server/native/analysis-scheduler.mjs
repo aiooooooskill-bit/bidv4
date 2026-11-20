@@ -23,18 +23,6 @@ export function analysisQueue(){
   },
  };
 }
-// Ignore changing source coordinates for the same rejected field, while keeping its title and reason.
-export function checkFormatRetry(worker, message){
- const reasons=message.split('\n').filter(Boolean).map(line=>line.replace(/第\d+行「/g,'行「')
-  .replace(/d\d+L\d+(?:-L?\d+)?/gi,'<行号>').split('。本册目录候选')[0].split('。当前依据')[0]);
- const signature=JSON.stringify([...new Set(reasons)].sort());
- worker.formatAttempts=(worker.formatAttempts??0)+1;
- const repeated=signature===worker.formatFailure;
- worker.formatFailure=signature;
- if(repeated||worker.formatAttempts>=6){
-  return new Error('格式解读停止：'+(repeated?'相同问题重复出现':'已达到本轮六次失败提交上限')+'。最后一次反馈：'+message);
- }
-}
 export async function runAnalysisLanes(runLane,{signal}={}){
  signal?.throwIfAborted();
  const controller=new AbortController(),abort=()=>controller.abort(signal.reason),queue=analysisQueue();

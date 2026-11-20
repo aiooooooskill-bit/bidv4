@@ -144,7 +144,7 @@ def deliverables(tid):
     """Project review shares the published ledger and existing section validation receipts."""
     if selection(tid)['mode'] != 'platform':
         return {}
-    from . import bidder, build_state, delivery_materials, outline_contract, writing_plan
+    from . import bidder, build_state, outline_contract, writing_plan
     from .outline_reconciliation import REQUIRED
     from ..parse.docx_text import load_text_document
     from ..tools.docx_ops import _accepted_text, _image_refs
@@ -165,10 +165,6 @@ def deliverables(tid):
         by_section.setdefault(row['章节路径'], []).append(row)
     result = {key: {**item, 'sections': []} for key, item in ledger.items()
               if item['state'] in REQUIRED and item['kind'] not in ('文件', '部分', '章节')}
-    for entries in bindings.values():
-        for key, item in entries.items():
-            if item.get('proof'):
-                result.setdefault(key, {**item, 'sections': []})['proof'] = item['proof']
     for section in sections:
         path = section['path']
         keys = bindings[path].keys() & result.keys()
@@ -190,14 +186,6 @@ def deliverables(tid):
         for key in keys:
             item = result[key]
             unresolved = list(gaps)
-            if proof := bindings[path][key].get('proof'):
-                if doc is None:
-                    unresolved.append('未见' + proof['label'])
-                else:
-                    issues, receipts = delivery_materials.embedded_evidence(bidder_state, proof, doc, target)
-                    unresolved.extend(issues)
-                    if receipts and proof.get('seal_required'):
-                        unresolved.append('合同公章仍须核对原件')
             if ready and item['kind'] == '格式件':
                 blank = re.compile(r'(?:签字(?:或盖章)?|签名|盖章|公\s*章)[）)]?\s*[：:]\s*[_＿]*$')
                 if any(blank.search(value) and not any(_image_refs(p)) for p, value in paragraphs):

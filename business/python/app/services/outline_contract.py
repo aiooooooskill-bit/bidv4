@@ -35,10 +35,6 @@ def _save(tid, value):
     artifact_store._atomic_write(path(tid), json.dumps(value, ensure_ascii=False, indent=2))
 
 
-def _format_analysis(tid):
-    return (artifact_store.work_dir(tid) / 'analysis/requirements-format.md').read_text(encoding='utf-8')
-
-
 def published_compilation(tid):
     published = published_ledger(tid)
     if published is None:
@@ -48,7 +44,6 @@ def published_compilation(tid):
 
 def begin(tid, action_id):
     from .lot_analysis import DOCUMENTS
-    from .outline_reconciliation import check_format_analysis
     from .page_flow import directory, source_selection
     task = artifact_store.task_dir(tid)
     selection = source_selection(tid)
@@ -63,33 +58,30 @@ def begin(tid, action_id):
     analysis = [f'work/analysis/{document}.md' for document in DOCUMENTS]
     if any(not (task/name).is_file() for name in analysis):
         raise ValueError('八份招标解读尚未全部生成')
-    try:
-        checks, structure = check_format_analysis(tid, _format_analysis(tid))
-    except ValueError as error:
-        raise ValueError(f'请先重新核对格式解读，再生成目录：{error}') from error
     previous = _load(tid) if path(tid).is_file() else {}
+    structure = previous.get('structure', []) if previous.get('inputs') == inputs else []
     published = previous.get('published')
     deliverables = previous.get('deliverables') if previous.get('inputs') == inputs else None
-    compilation = previous.get('compilation') if deliverables else None
-    if not compilation and deliverables and published and published.get('deliverables') == deliverables and published['inputs'] == inputs:
+    compilation = previous.get('compilation') if deliverables is not None else None
+    if not compilation and deliverables is not None and published and published.get('deliverables') == deliverables and published['inputs'] == inputs:
         compilation = published['compilation']
     value = {'action_id': action_id, 'inputs': inputs, 'sources': sources, 'baseline': baseline,
              'compilation': compilation, 'deliverables': deliverables, 'published': published, 'structure': structure,
              'compose': previous.get('compose') if compilation else None}
     _save(tid, value)
-    context = {'analysis_files': analysis,
+    from .outline_reconciliation import project_requirements
+    context = {**project_requirements(tid), 'analysis_files': analysis,
                'sources': [{'source': number, 'name': name} for number, name in enumerate(sources, 1)],
                'baseline': baseline,
                'compilation_exists': bool(compilation),
                'source_deliverables': deliverables,
-               'format_deliverables': checks,
-               'format_outline': structure,
+               'source_outline': structure,
                'delivery_checklist_path': 'work/analysis/requirements-submission.md'}
     artifact_store._atomic_write(context_path(tid), json.dumps(context, ensure_ascii=False, indent=2))
     return context
 
 
-def register_deliverables(tid, session, items):
+def register_deliverables(tid, session, items, structure):
     from . import outline_reconciliation, source_evidence
 
     with artifact_store.write_lock():
@@ -97,16 +89,25 @@ def register_deliverables(tid, session, items):
         value = _load(tid)
         if record['action_id'] != value['action_id'] or value['inputs'] != _inputs(tid):
             raise BusinessError(409, '当前目录执行或解读依据已变化，请重新启动目录生成')
-        format_analysis = _format_analysis(tid)
-        format_rows, structure = outline_reconciliation.check_format_analysis(tid, format_analysis)
+        structure = [outline_reconciliation.SourceNode.model_validate(row).model_dump() for row in structure]
         previous = {**((value.get('published') or {}).get('deliverables') or {}),
                     **(value.get('deliverables') or {})}
-        deliverables = outline_reconciliation.register(tid, items, previous, format_rows, structure)
-        outline_reconciliation.coverage(format_analysis, deliverables, value['sources'])
-        outline_reconciliation.check_source_qualification(tid, deliverables)
-        if value.get('deliverables') != deliverables:
-            _save(tid, {**value, 'deliverables': deliverables, 'compilation': None, 'compose': None})
+        deliverables = outline_reconciliation.register(tid, items, previous, structure)
+        if value.get('deliverables') != deliverables or value.get('structure') != structure:
+            changes = [{'id': key, 'before': previous.get(key), 'after': item,
+                        'reason': item.get('change_reason', '')}
+                       for key, item in deliverables.items() if previous.get(key) != item]
+            changes.extend({'id': key, 'before': item, 'after': None,
+                            'reason': '本轮完整登记未包含此项，请模型回查是否确需移除，不能仅凭同名认定替代'}
+                           for key, item in previous.items() if key not in deliverables)
+            _save(tid, {**value, 'deliverables': deliverables, 'structure': structure,
+                        'deliverable_changes': changes, 'compilation': None, 'compose': None})
     return deliverables
+
+
+def deliverable_changes(tid):
+    return [{'id': item['id'], 'before': item['before'], 'after': item['after'], 'reason': item['reason']}
+            for item in _load(tid).get('deliverable_changes', []) if item['before'] is not None]
 
 
 def published_ledger(tid):
@@ -149,6 +150,19 @@ def submit(tid, session, compilation, *, expected, compose):
                         action_id=record['action_id'], mode='analysis')
     candidate = {**value, 'compilation': content, 'compose': compose}
     rows = outline_requirements.compilation_rows(tid, content)
+    # This checks two representations of the same field, not the business
+    # correctness of a model-selected source range.
+    from ..tools.validate_analysis import citation_ranges
+    from .outline_reconciliation import row_ids
+    templates = outline_requirements.templates(rows)
+    for row in rows:
+        if row['类型'] == '模板':
+            continue
+        expected_ranges = {tuple(ref) for key in row_ids(row)
+                           for ref in value['deliverables'].get(key, {}).get('template', [])}
+        actual_ranges = set(citation_ranges(templates[row['编号']]['依据'], value['sources'], {'file': None})) if row['编号'] in templates else set()
+        if expected_ranges != actual_ranges:
+            raise ValueError('模板范围须与已登记台账一致，请先回查原文修正对应台账项：' + row['事项'])
     docs = _validated(tid, candidate, rows=rows)
     with artifact_store.write_lock():
         latest = source_evidence.active(tid, session, kinds=('outline',))
@@ -173,14 +187,10 @@ def _validated(tid, value, *, rows=None):
     from . import outline_reconciliation, outline_requirements
     if value['inputs'] != _inputs(tid):
         raise ValueError('来源或解读已变化，本轮目录依据失效')
-    if not value.get('deliverables'):
+    if value.get('deliverables') is None:
         raise ValueError('请先调用 write_source_deliverables 登记原文交付项')
     if not value.get('compilation'):
         raise ValueError('请先提交本轮目录编排')
-    format_analysis = _format_analysis(tid)
-    outline_reconciliation.check_format_analysis(tid, format_analysis)
-    outline_reconciliation.coverage(format_analysis, value['deliverables'], value['sources'])
-    outline_reconciliation.check_source_qualification(tid, value['deliverables'])
     rows = outline_requirements.compilation_rows(tid, value['compilation']) if rows is None else rows
     docs = parse_direct_documents(outline_requirements.scaffold(rows))
     old = value.get('baseline')
@@ -211,7 +221,6 @@ def _validated(tid, value, *, rows=None):
                     # another branch introduces a duplicate display title.
                     node['章节标识'] = old_nodes[node_path].get('章节标识') or old_nodes[node_path]['目录名称']
     attach_direct_evidence(docs, value['sources'], artifact_store.work_dir(tid))
-    outline_requirements.check(tid, docs, value['sources'], rows=rows)
     outline_reconciliation.reconcile(value['deliverables'], rows, docs, value['sources'])
     return docs
 

@@ -1,6 +1,6 @@
 {
   "name": "ooo-bidpliot",
-  "version": "0.1.18-drafting-toolbar.1",
+  "version": "0.1.18-tender-deliverables.4",
   "private": true,
   "type": "module",
   "description": "招投标工作台：AI + 招投标平台。",
@@ -164,6 +164,8 @@
     "docs/DSH-ALPHA2-ACCEPTANCE-2026-11-02.md",
     "docs/evidence/release-0.1.12-validation.json",
     "docs/DSH-RC5-ACCEPTANCE-2026-11-02.md",
+    "docs/MATERIAL-LEDGER-AND-AGENT-REPAIR-PLAN-2026-11-20.md",
+    "docs/MATERIAL-LEDGER-AND-AGENT-REPAIR-IMPLEMENTATION-2026-11-20.md",
     "docs/evidence/release-0.1.13-validation.json"
   ],
   "peerDependenciesMeta": {

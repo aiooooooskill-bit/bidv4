@@ -826,6 +826,43 @@ def word_range_indices(mapping, ranges, body_count, *, chapter=False):
         indices.update(range(min(hits), end))
     return sorted(indices)
 
+
+def _remap_copied_bookmarks(doc, elements):
+    """Namespace imported bookmarks and their local references as one block."""
+    markers = [node for element in elements for node in element.iter(qn('w:bookmarkStart'), qn('w:bookmarkEnd'))]
+    imported = set(markers)
+    occupied = [node for node in doc.element.body.iter(qn('w:bookmarkStart'), qn('w:bookmarkEnd')) if node not in imported]
+    next_id = max((int(node.get(qn('w:id'))) for node in occupied if (node.get(qn('w:id')) or '').isdigit()), default=0) + 1
+    names, identifiers = {}, {}
+    for node in markers:
+        if node.tag != qn('w:bookmarkStart'):
+            continue
+        old_id, old_name = node.get(qn('w:id')), node.get(qn('w:name'))
+        identifiers[old_id] = str(next_id)
+        next_id += 1
+        if old_name:
+            names[old_name] = 'bid_' + uuid.uuid4().hex[:20]
+            node.set(qn('w:name'), names[old_name])
+    for node in markers:
+        if node.get(qn('w:id')) in identifiers:
+            node.set(qn('w:id'), identifiers[node.get(qn('w:id'))])
+    for element in elements:
+        for node in element.iter(qn('w:hyperlink')):
+            anchor = node.get(qn('w:anchor'))
+            if anchor in names:
+                node.set(qn('w:anchor'), names[anchor])
+        for node in element.iter(qn('w:instrText'), qn('w:fldSimple')):
+            text = node.text if node.tag == qn('w:instrText') else node.get(qn('w:instr'))
+            if not text:
+                continue
+            for old, new in names.items():
+                text = re.sub(r'(?<=\s)' + re.escape(old) + r'(?=\s|$)', lambda _: new, text)
+                text = text.replace('"' + old + '"', '"' + new + '"')
+            if node.tag == qn('w:instrText'):
+                node.text = text
+            else:
+                node.set(qn('w:instr'), text)
+
 def _sig_shingles(text: str) -> set[str]:
     """强归一化（只留中文与字母数字）的 10 字 shingle 集合：重复注入探测用，
     格式符号（表格竖线/视图标签/列表前缀）不参与比对。"""
@@ -1589,7 +1626,8 @@ def _word_template(task_id, relative):
             path = 'body/' + prefix + body_contract.sanitize_name(body_contract.section_identity(node)) + '.docx'
             if path != relative or node.get('交付形态') != '模板或附件填充':
                 continue
-            names = [p.name for p in sources_dir(task_id).iterdir() if p.is_file()]
+            from ..services.source_evidence import documents
+            names = [doc['name'] for doc in documents(task_id, 'analysis')]
             if any(name.lower().endswith('.docx') for name, _, _ in citation_ranges(node.get('依据', ''), names, {'file': None})):
                 return node
     return None
@@ -1730,7 +1768,8 @@ def docx_section_read(path: BodyDocxPath, table: Index | None = None, row: Index
         cell = doc.tables[table - 1].rows[row - 1].cells[col - 1]
         return (f'[T{table}R{row}C{col} 完整单元格] 修订传table={table},row={row},col={col}；find须落在同一格内段落。\n'
                 + '\n'.join(f'[格内段{i}] {_accepted_text(p._p)}' for i, p in enumerate(cell.paragraphs, 1)))
-    return '\n'.join(view_lines(doc))
+    receipts = [f'{key}：{value.get("paragraphs", 0)}段／{value.get("tables", 0)}表' for key, value in original_usage(doc).items() if key.startswith('source:')]
+    return '\n'.join(view_lines(doc)) + ('\n[原文采用回执 original_key]\n' + '\n'.join(receipts) if receipts else '')
 
 @_tool_guard('注入')
 def docx_material_inject(block_id: str, dest: BodyDocxPath, chapter: str='') -> str:
@@ -1816,6 +1855,7 @@ def docx_material_inject(block_id: str, dest: BodyDocxPath, chapter: str='') -> 
                 n_para += 1
         if n_para + n_tbl == 0:
             return '[注入失败] 映射区间内没有可注入的段落/表格元素'
+        _remap_copied_bookmarks(dst_doc, copied)
         n_style, style_remap = _merge_missing_styles(src, dst_doc, copied)
         n_num = _merge_missing_numbering(src, dst_doc, copied, style_id_remap=style_remap)
         _merge_missing_comments(src, dst_doc, copied)
@@ -1834,33 +1874,29 @@ def docx_material_inject(block_id: str, dest: BodyDocxPath, chapter: str='') -> 
     return f"[已注入] 《{b.get('title') or '素材块'}》（{scope}）→ work/{rel}：段落 {n_para} 个、表格 {n_tbl} 张、图片 {n_img} 张（内容与格式逐字节取自素材原件，样式引用沿用源文档）" + (f'，随迁样式定义 {n_style} 个、编号定义 {n_num} 组' if n_style or n_num else '') + '\n下一步：docx_section_read 拿段落序号 → edit_docx 定向修订（结合原文和本次承诺清单核对名称与参数）；有需要时用 check_name_residue 提示疑似旧名，结合上下文判断。'
 
 @_tool_guard('注入')
-def docx_source_inject(source: str, dest: BodyDocxPath, lines: str='') -> str:
-    """把任务 sources/ 里招标原件的 docx 内容原样拷进正文节（元素级：段落/表格/图片零转写）。
+def docx_source_inject(dest: BodyDocxPath, item_id: str) -> str:
+    """按当前章节台账item_id保真插入原表样。只传dest和item_id；来源、范围、版本由台账绑定。
 
-    用途：格式跟随与格式件节点（投标函/授权书/投标一览表等）——招标规定的格式
-    原样拷入目标节文件（格式逐字节保真，不重排不走样），再用 edit_docx
-    填空适配（表格空格子 fill、旧值 replace；承诺值出自清单、未定值用 docx_comment_add 加批注记待办）。
-    仅支持 DOCX；独立 PDF 原格式用 docx_image_insert 全页引用，无法定位完整原件时批注缺口，不重新编写。注入内容
-    不带修订标记（干净底稿，填空改值才标记）。
-    Args:
-        source: 任务 sources/ 里的文件名（如 招标文件.docx、格式附件-投标函.docx；
-                目录部分会被剥掉，只在 sources/ 内寻址）
-        dest: 目标节文件（须已用 docx_section_create 创建）
-        lines: 可选单行 "L15" 或行号区间 "起-止"（该来源解析 md 的行号闭区间，取自
-               work/parse/<文件名>/<文件名>.outline.json 的 start_line/end_line 或
-               analysis 表出处列，可带 L 前缀如 L412-L430）；留空 = 整份文件
-               （独立格式附件的常态用法）
+    先读取写作指引中的实际插入项。范围有误先报告主线程修正台账，不自行拼source或lines。
+    已有错误模板须用docx_source_replace替换，不向原稿重复追加。
     """
     task_id = _task_id()
     if not task_id:
         return '[注入失败] 当前会话未归属任务'
-    name = (source or '').strip().replace('\\', '/').rsplit('/', 1)[-1]
-    if not name:
-        return '[注入失败] 未指定来源文件'
+    try:
+        dst, rel = _dest_path(task_id, dest, must_exist=True)
+        from ..services import source_insertions
+        item = next((entry for entry in source_insertions.items(task_id, rel) if entry['id'] == item_id), None)
+        if item is None:
+            return '[引用待定位] 当前章节没有此item_id，请读取当前台账插入项'
+        name, scope = item['source'], item['scope']
+        lines = '' if scope == '整件' else scope
+    except ValueError as error:
+        return '[注入失败] ' + str(error)
     sroot = sources_dir(task_id).resolve()
     src_path = (sroot / name).resolve()
     if sroot != src_path and sroot not in src_path.parents:
-        return f'[注入失败] 路径越界：{source}'
+        return f'[注入失败] 路径越界：{name}'
     if not src_path.is_file():
         return f'[注入失败] sources/ 下没有文件：{name}（文件名以 check_pipeline_state 的 [sources]/[candidates] 段为准）'
     if src_path.suffix.lower() != '.docx':
@@ -1877,25 +1913,39 @@ def docx_source_inject(source: str, dest: BodyDocxPath, lines: str='') -> str:
             return '[注入失败] lines 须为「起-止」行号（如 412-430 或 L412-L430），取自 outline.json 或 analysis 出处列'
         if lo > hi:
             lo, hi = (hi, lo)
-    try:
-        dst, rel = _dest_path(task_id, dest, must_exist=True)
-    except ValueError as e:
-        return f'[注入失败] {e}'
-    from ..services import writing_plan
-    scope = f'L{lo}-L{hi}' if lo is not None else '整件'
-    planned = next((row for row in writing_plan.for_section(task_id, rel)
-                    if row['材料'] == 'sources/' + name and row['采用范围'] == scope), None)
-    if planned is None:
-        return '[注入失败] 原文件或范围与本节选材指引不一致，请先由主代理核对完整格式范围并更新指引'
+    from ..services import writing_plan, source_insertions
+
+    def pending(error):
+        message = f'《{name}》{scope}：{error}'
+        source_insertions.staged_result(task_id, rel, item, False, message)
+        return f'[引用待定位] {message}。item_id={item["id"]}，本项尚未插入，其余章节可以继续。'
+
     if lo is not None:
-        writing_plan.template_range(task_id, name, scope, planned['招标依据'])
+        try:
+            lo,hi=writing_plan.template_range(task_id,name,scope,'')
+        except ValueError as error:
+            return pending(error)
     with _docx_path_lock(dst):
         source_hash = sha256_file(src_path)
         src = Document(str(src_path))
         dst_doc = Document(str(dst))
-        idx = (range(len(src.element.body)) if lo is None else
-               word_range_indices(_source_element_lines(src_path), [(lo, hi)], len(src.element.body), chapter=True))
-        elements = complete_word_elements(src, idx)
+        parsed = work_dir(task_id) / 'parse' / name / (name + '.md')
+        parse_hash = sha256_file(parsed) if parsed.is_file() else None
+        receipt_key = 'source:' + name + ':' + scope
+        previous = original_usage(dst_doc).get(receipt_key)
+        if (previous and parse_hash and previous.get('parse_sha256') == parse_hash
+                and previous['sha256'] == source_hash
+                and not receipt_issues(content_receipt(dst_doc, list(dst_doc.element.body)), [previous])):
+            _set_document_variable(dst_doc, _ORIGINAL_VAR_PREFIX + receipt_key, dict(previous, item_id=item['id']))
+            _atomic_save(dst_doc, dst)
+            source_insertions.staged_result(task_id, rel, item, True)
+            return f'[已注入] 本项原件已完整保留，已绑定 item_id={item["id"]}；work/{rel} 未追加重复内容。'
+        try:
+            idx = (range(len(src.element.body)) if lo is None else
+                   word_range_indices(_source_element_lines(src_path), [(lo, hi)], len(src.element.body)))
+            elements = complete_word_elements(src, idx)
+        except ValueError as error:
+            return pending(error)
         incoming = _sig_shingles(''.join(''.join(el.itertext()) for el in elements))
         if len(incoming) >= 5:
             cur = _sig_shingles(''.join(dst_doc.element.body.itertext()))
@@ -1917,17 +1967,134 @@ def docx_source_inject(source: str, dest: BodyDocxPath, lines: str='') -> str:
             else:
                 n_para += 1
         if n_para + n_tbl == 0:
-            return '[注入失败] 区间内没有可拷贝的段落/表格元素'
+            return pending('区间内没有可拷贝的段落/表格元素')
+        _remap_copied_bookmarks(dst_doc, copied)
         n_style, style_remap = _merge_missing_styles(src, dst_doc, copied)
         n_num = _merge_missing_numbering(src, dst_doc, copied, style_id_remap=style_remap)
         _merge_missing_comments(src, dst_doc, copied)
         if sha256_file(src_path) != source_hash:
             return '[注入失败] 格式原件在复制期间已变化，未保存；请核对当前选材'
         _set_document_variable(dst_doc, _ORIGINAL_VAR_PREFIX + 'source:' + name + ':' + scope,
-                               dict(adoption_receipt(dst_doc, copied), sha256=source_hash))
+                               dict(adoption_receipt(dst_doc, copied), sha256=source_hash,
+                                    parse_sha256=parse_hash, item_id=item['id']))
         _atomic_save(dst_doc, dst)
+        source_insertions.staged_result(task_id, rel, item, True)
     scope = '整份文件' if lo is None else f'行号区间 {lo}-{hi}'
     return f'[已注入] 《{name}》（{scope}）→ work/{rel}：段落 {n_para} 个、表格 {n_tbl} 张、图片 {n_img} 张（内容与格式逐字节取自招标原件）' + (f'，随迁样式定义 {n_style} 个、编号定义 {n_num} 组' if n_style or n_num else '') + '\n下一步：docx_section_read 拿段落序号与表格格坐标 → edit_docx 填空（表格空格子 fill、旧值 replace；招标方信息保留、我方信息按承诺清单填，未定值用 docx_comment_add 加批注记待办——正文不写占位文字）→ validate_body 自查。'
+@_tool_guard('替换')
+def docx_source_replace(dest: BodyDocxPath, item_id: str, original_key: str, retain_paras: list[int] | None = None) -> str:
+    """替换指定招标原文块；来源及新范围取当前台账item_id，original_key取docx_section_read回执。
+
+    保留块外内容、可唯一对应的已填段落及全部Word批注。无法可靠定位或映射则保留原稿并报告，
+    不通过整章重建完成局部修复。retain_paras只用于主线程明确指定、应作为本章自由正文保留的
+    原稿P段号（如原文仅提供标题而允许自拟内容），不自行决定材料适用性或转移其他章节。
+    """
+    task_id = _task_id()
+    if not task_id:
+        return '[替换失败] 当前会话未归属任务'
+    dst, rel = _dest_path(task_id, dest, must_exist=True)
+    doc = Document(str(dst))
+    receipt = original_usage(doc).get(original_key)
+    if not original_key.startswith('source:') or not receipt or not receipt.get('paragraph_ids'):
+        return '[替换失败] 缺少可定位的原文块采用记录，请读取现稿及回执，不猜范围'
+    old_name, _, old_scope = original_key[len('source:'):].rpartition(':')
+    old_source = sources_dir(task_id) / old_name
+    if not old_source.is_file() or sha256_file(old_source) != receipt['sha256']:
+        return '[替换失败] 旧模板来源版本无法核对，未覆盖现稿'
+    old_src = Document(str(old_source))
+    from ..knowledge import materials_lib
+    ranges = materials_lib.parse_ranges(old_scope)
+    indices = word_range_indices(_source_element_lines(old_source), ranges, len(old_src.element.body)) if ranges else range(len(old_src.element.body))
+    original = complete_word_elements(old_src, indices)
+    original_texts = [_accepted_text(p) for element in original for p in element.iter(qn('w:p'))]
+    original_coordinates = [(index, offset) for index in indices
+                            if old_src.element.body[index].tag in (qn('w:p'), qn('w:tbl'))
+                            for offset, _ in enumerate(old_src.element.body[index].iter(qn('w:p')))]
+    ids = receipt['paragraph_ids']
+    if len(original_texts) != len(ids):
+        return '[替换失败] 旧原文与采用段落数量不一致，不能可靠保留填写内容'
+    wanted = set(ids)
+    blocks = [el for el in doc.element.body if any(p.get(qn('w14:paraId')) in wanted for p in el.iter(qn('w:p')))]
+    if not blocks or any(p.get(qn('w14:paraId')) not in wanted for el in blocks for p in el.iter(qn('w:p'))):
+        return '[替换失败] 原文块与其他内容混合，未扩大删除范围'
+    paragraphs = {p.get(qn('w14:paraId')): p for el in blocks for p in el.iter(qn('w:p'))}
+    if wanted != paragraphs.keys():
+        return '[替换失败] 旧块段落已变化，先核对现稿及原件定位'
+    modified = [(text, deepcopy(paragraphs[pid]), coordinate) for pid, text, coordinate in zip(ids, original_texts, original_coordinates)
+                if _accepted_text(paragraphs[pid]) != text]
+    retain_paras = retain_paras or []
+    if len(set(retain_paras)) != len(retain_paras) or any(index < 1 or index > len(doc.paragraphs) for index in retain_paras):
+        return '[替换失败] 保留段落须使用现稿实际且不重复的P段号'
+    retained = [deepcopy(doc.paragraphs[index - 1]._p) for index in retain_paras]
+    retained_ids = {p.get(qn('w14:paraId')) for p in retained}
+    modified_ids = {p.get(qn('w14:paraId')) for _, p, _ in modified}
+    if not retained_ids <= modified_ids:
+        return '[替换失败] 只保留本次旧块中明确点名的已填段落，不能借此扩展范围'
+    modified = [(text, p, coordinate) for text, p, coordinate in modified if p.get(qn('w14:paraId')) not in retained_ids]
+    from ..services import source_insertions
+    item = next((entry for entry in source_insertions.items(task_id, rel) if entry['id'] == item_id), None)
+    if item is None:
+        return '[替换失败] 当前台账项已变化，请刷新本章指引'
+    target_coordinates = []
+    if item['source'] == old_name:
+        target_ranges = materials_lib.parse_ranges(item['scope'])
+        target_indices = word_range_indices(_source_element_lines(old_source), target_ranges, len(old_src.element.body)) if target_ranges else range(len(old_src.element.body))
+        target_coordinates = [(index, offset) for index in target_indices
+                              if old_src.element.body[index].tag in (qn('w:p'), qn('w:tbl'))
+                              for offset, _ in enumerate(old_src.element.body[index].iter(qn('w:p')))]
+    comment_ids = {node.get(qn('w:id')) for el in blocks for node in el.iter(qn('w:commentReference'))}
+    children = list(doc.element.body)
+    positions = [children.index(el) for el in blocks]
+    if positions != list(range(min(positions), max(positions) + 1)):
+        return '[替换失败] 旧块跨越其他内容，未扩大删除范围'
+    insertion_index = min(positions)
+    for el in blocks:
+        doc.element.body.remove(el)
+    for variable in list(doc.settings.element.iter(qn('w:docVar'))):
+        if variable.get(qn('w:name')) == _ORIGINAL_VAR_PREFIX + original_key:
+            variable.getparent().remove(variable)
+    before_ids = {p.get(qn('w14:paraId')) for p in doc.element.body.iter(qn('w:p'))}
+    _atomic_save(doc, dst)
+    result = docx_source_inject(dest, item_id)
+    if not result.startswith('[已注入]'):
+        raise ValueError(result)
+    doc = Document(str(dst))
+    added = [el for el in doc.element.body if any(p.get(qn('w14:paraId')) not in before_ids for p in el.iter(qn('w:p')))]
+    new_paragraphs = [p for el in added for p in el.iter(qn('w:p'))]
+    if not new_paragraphs:
+        current = original_usage(doc).get('source:' + item['source'] + ':' + item['scope'], {})
+        present = {p.get(qn('w14:paraId')): p for p in doc.element.body.iter(qn('w:p'))}
+        new_paragraphs = [present[pid] for pid in current.get('paragraph_ids', []) if pid in present]
+    coordinates = dict(zip(target_coordinates, new_paragraphs)) if len(target_coordinates) == len(new_paragraphs) else {}
+    for original_text, filled, coordinate in modified:
+        matches = [coordinates[coordinate]] if coordinate in coordinates else [p for p in new_paragraphs if _accepted_text(p) == original_text]
+        if len(matches) != 1:
+            raise ValueError('已填内容在新模板中无唯一对应，未提交替换：' + _accepted_text(filled)[:80])
+        target = matches[0]
+        filled.set(qn('w14:paraId'), target.get(qn('w14:paraId')))
+        target.getparent().replace(target, filled)
+        if target in added:
+            added[added.index(target)] = filled
+        new_paragraphs[new_paragraphs.index(target)] = filled
+    # Injection appends; restore the original block position without relying on paragraph numbering.
+    for offset, element in enumerate(added):
+        doc.element.body.remove(element)
+        doc.element.body.insert(insertion_index + offset, element)
+    for offset, paragraph in enumerate(retained):
+        doc.element.body.insert(insertion_index + len(added) + offset, paragraph)
+    _remap_copied_bookmarks(doc, retained)
+    remaining = {n.get(qn('w:id')) for n in doc.element.body.iter(qn('w:commentReference'))}
+    if new_paragraphs:
+        for identifier in sorted(comment_ids - remaining):
+            paragraph = new_paragraphs[0]
+            start, end, run, reference = (OxmlElement(tag) for tag in ('w:commentRangeStart', 'w:commentRangeEnd', 'w:r', 'w:commentReference'))
+            for node in (start, end, reference):
+                node.set(qn('w:id'), identifier)
+            paragraph.append(start); paragraph.append(end); run.append(reference); paragraph.append(run)
+    _atomic_save(doc, dst)
+    return '[已替换] ' + rel + '；已保留块外内容、可对应填写与Word批注。请回读新模板及相邻内容，按本次事项逐项核实。'
+
+
 _IMG_MAX_HEIGHT = Cm(18)
 
 def _tracked_image_paragraph(doc: Document, data: bytes):
@@ -1994,6 +2161,7 @@ def _insert_original_docx(doc, src: Path, after: str):
         return err, '', '', []
     for previous, following in zip(copied, copied[1:]):
         previous.addnext(following)
+    _remap_copied_bookmarks(doc, copied)
     _merge_count, remap = _merge_missing_styles(original, doc, copied)
     _merge_missing_numbering(original, doc, copied, style_id_remap=remap)
     _merge_missing_comments(original, doc, copied)
@@ -2067,15 +2235,6 @@ def docx_image_insert(dest: BodyDocxPath, image: str, after: str='', page: int=1
     original_key = asset['id'] if asset else material['id'] if material else 'source:' + src.name + ':整件' if source_whole else None
     if asset and not any(r['材料'] == asset['id'] and r['用途'] == '原件证明' for r in planned):
         return '[插图失败] 本节指引没有选择该公司原件，请由主代理纠正选材后再注入'
-    from ..services import bidder, build_state, delivery_materials
-    proofs = delivery_materials.proof_rules(build_state.section_deliverables(task_id).get(rel, {}))
-    if proofs and not asset:
-        return '[插图失败] 本节须插入选材台账核准的公司原件'
-    if proofs:
-        bidder_state = bidder.require_confirmed(task_id)
-        for proof in proofs:
-            if issue := delivery_materials.mismatch(item, proof, bidder_state):
-                return '[插图失败] ' + issue
     if material and not any((b := db.mt_get_block(r['材料'])) and b['file_id'] == material['id']
                             for r in planned if r['材料'].startswith('blk_')):
         return '[插图失败] 本节指引没有选择该素材原件'
@@ -2674,9 +2833,15 @@ def edit_docx(path: BodyDocxPath, edits: RevisionEdits) -> str:
         if template:
             if body_contract.is_pricing(template['目录名称']):
                 return failure('报价内容保留原文，不填写或改写；只用docx_comment_add添加Word批注请用户后续补充，不发起补充提问。')
+            source_blocks = [receipt.get('paragraph_ids', []) for key, receipt in original_usage(doc).items() if key.startswith('source:')]
+            protected = {pid for ids in source_blocks for pid in ids}
+            block_ends = {ids[-1] for ids in source_blocks if ids}
             for item in items:
                 if item['action'] not in ('replace', 'fill'):
-                    return failure('Word格式件只填原有空位，不能增删段落。缺值保留原空白，用docx_comment_add添加真正的Word批注。')
+                    para = item.get('para', 0)
+                    pid = doc.paragraphs[para - 1]._p.get(qn('w14:paraId')) if 0 < para <= len(doc.paragraphs) else None
+                    if not source_blocks or (pid in protected and not (item['action'] == 'insert_after' and pid in block_ends)):
+                        return failure('不能删除原表样段落或在原表样内部插段；原文明示的自由内容可写在已注入原文块之后，原条款和表格保留。缺值保留原空白并添加Word批注。')
         para_items = [item for item in items if 'para' in item]
         cell_items = [item for item in items if 'table' in item]
         paras = doc.paragraphs
@@ -3062,7 +3227,7 @@ def docx_assemble_volume() -> str:
     生成。模板填充类节点按实际成稿并入；缺少章节时不发布整册。
     节内修订按「接受全部修订」压平，树外标题不进入目录。整本是派生产物，改内容
     回节文件层改（或让模型改）再重新调用本工具覆盖合册，直接手改整本会被下次
-    合册覆盖。**章节齐全且没有待校验写入时，合册自动发布为整本标书产物**（每册
+    合册覆盖。**章节齐全且当前文件可读取时，合册自动发布为整本标书产物**（每册
     一条；docx 内容未变不重复发布）；否则只保留工作区合册，不覆盖旧发布包。
     """
     task_id = _task_id()
@@ -3102,15 +3267,15 @@ def docx_assemble_volume() -> str:
     checklists = {section['path'] for section in sections if section.get('generated_checklist')}
     pending -= checklists
     if pending:
-        return '[合册失败] 以下章节写入后尚未校验：' + '、'.join(sorted(pending)) + '；请对每章调用 validate_body，然后重新合册。'
+        reports.append('待处理：以下章节沿用既有待校验记录：' + '、'.join(sorted(pending)))
     plan_errors = build_state.guide_reference_issues(task_id, (wroot / 'body/写作指引.md').read_text(encoding='utf-8'))
     for section in sections:
         path = wroot / section['path']
         if path.is_file() and section['path'] not in checklists:
             plan_errors.extend(section['path'] + '：' + issue for issue in
                                writing_plan.adoption_issues(task_id, section['path'], load_text_document(path)[0], path))
-    if plan_errors:
-        return '[合册失败] 逐章选材/实际采用未完整落实：' + '；'.join(plan_errors)
+    reports.extend('待处理：'+error for error in plan_errors)
+    current_volumes = {item['name']: item for item in build_state.volume_states(task_id, recorded)}
     seen_vols: dict[str, str] = {}
     for doc in docs:
         vol = body_contract.document_name(doc)
@@ -3119,6 +3284,10 @@ def docx_assemble_volume() -> str:
             reports.append(f'⚠️ 册名「{vol}」与「{seen_vols[vol_key]}」清洗后同名（节目录与整本文件会互覆），本册未合册——请在目录产物中改册名后重新合册')
             continue
         seen_vols[vol_key] = vol
+        if current_volumes.get(vol, {}).get('status') == 'ready' and not unassigned:
+            consumed.update(section['path'] for section in sections if section['volume'] == vol)
+            reports.append(f'{vol}：正文、依据和已发布整册未变，复用原整册')
+            continue
         vol_dir = vol_key if multi else ''
         dst_rel = f'body/{body_contract.VOLUME_PREFIX}{vol_key}.docx'
         nodes = list(_tree_nodes(doc.get('directory') or []))
@@ -3248,6 +3417,7 @@ def docx_assemble_volume() -> str:
             if is_cover:
                 document_format.preserve_cover(src,copied)
                 document_pagination.clear_cover_breaks(copied)
+            _remap_copied_bookmarks(out, copied)
             _style_n, style_remap = _merge_missing_styles(src, out, copied)
             if h is not None:
                 _remove_leading_page_breaks(copied)

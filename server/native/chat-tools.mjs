@@ -15,7 +15,7 @@ export async function chatAttachments(ctx,agent){
 export async function projectStatus(ctx,tid,link){
  const state=await ctx.bidBusiness.state(tid),{artifacts}=await ctx.bidBusiness.artifacts(tid);
  return {task_id:tid,title:state.task.title,stage:state.task.stage,execution:state.execution,workflow:state.workflow,bidder:state.bidder,sources:state.source_selection,body_sections:state.body_sections,review:reviewSummary(state.review),
-  outputs:artifacts.filter(a=>a.kind==='tender.volume'&&state.volume_states.some(v=>v.status==='ready'&&v.artifact_id===a.artifact_id)).map(a=>({name:a.display_name,link:link('/api/bidv4/artifacts/'+a.artifact_id+'/file')})),
+  outputs:artifacts.filter(a=>a.kind==='tender.volume'&&state.volume_states.some(v=>v.status==='ready'&&v.artifact_id===a.artifact_id)).map(a=>({name:a.display_name,pending_items:state.volume_states.find(v=>v.artifact_id===a.artifact_id)?.pending_items??[],link:link('/api/bidv4/artifacts/'+a.artifact_id+'/file')})),
   documents:[...new Set([...state.files.map(f=>f.path),...(state.body_files??[])])].map(path=>({name:path.split('/').pop(),path,link:link('/api/bidv4/workbench/raw?'+new URLSearchParams({task_id:tid,path}))}))};
 }
 export function reviewSummary(review){
@@ -58,7 +58,7 @@ export function registerChatTools(ctx,link){
   throw new BusinessError(422,'项目操作无效');
  });
  register('ooo_bidpliot_run','执行同一项目的解析解读、目录、制作、修订、审查或完整流程。analyse包含解析和八份解读；build含写作准备、正文和合册；full依次复用有效成果并完成解读、目录、制作；仅用户明确选择标书审核时传include_review=true，审核会消耗大量Token，默认不审核。章节只读核验也先以revise并显式read_only=true启动阶段，取得权限及本轮完成记账，不能用零散读取/校验代替。返回阶段指令后由当前Agent直接执行，不创建其他Agent或会话。resume用于修复缺项或答复后继续原自动流程。不得把failed/needs_input宣称完成。',{
-  task_id:{type:'string'},kind:{type:'string',enum:['analyse','outline','guide','promises','build','body','revise','review','full']},resume:{type:'boolean'},include_review:{type:'boolean',description:'仅用于full。用户明确选择标书审核时为true，默认false；恢复流程保留原选择。'},main_file:{type:'string'},supplements:{type:'array',items:{type:'string'}},page_target:{oneOf:[{type:'integer'},{type:'null'}]},numbering:{type:'string',enum:['decimal','chapter','gov','none']},sections:{type:'array',description:'仅用status返回的body_sections条目的volume和title原值选择有独立正文的章节，不猜册名、不拆祖先路径为额外章节。',items:{type:'object',properties:{volume:{type:'string'},title:{type:'string'}},required:['volume','title'],additionalProperties:false}},instruction:{type:'string'},read_only:{type:'boolean',description:'revise仅做读取核验、保留原稿时显式传true；此权限同时约束主线程和写手。普通定向修改不传或false。'},
+  task_id:{type:'string'},kind:{type:'string',enum:['analyse','outline','guide','promises','build','body','revise','review','full']},resume:{type:'boolean'},resume_action_id:{type:'string',description:'继续body/build/revise时与resume=true配套，使用真实原action_id；继续不等于重新生成。'},include_review:{type:'boolean',description:'仅用于full。用户明确选择标书审核时为true，默认false；恢复流程保留原选择。'},main_file:{type:'string'},supplements:{type:'array',items:{type:'string'}},page_target:{oneOf:[{type:'integer'},{type:'null'}]},numbering:{type:'string',enum:['decimal','chapter','gov','none']},sections:{type:'array',description:'仅用status返回的body_sections条目的volume和title原值选择有独立正文的章节，不猜册名、不拆祖先路径为额外章节。',items:{type:'object',properties:{volume:{type:'string'},title:{type:'string'}},required:['volume','title'],additionalProperties:false}},instruction:{type:'string'},read_only:{type:'boolean',description:'revise仅做读取核验、保留原稿时显式传true；此权限同时约束主线程和写手。普通定向修改不传或false。'},
  },['task_id','kind'],async(args,exec)=>{
   const tid=args.task_id;await runtime.bindConversation(tid,exec.agent);
   if(runtime.executionOwners.get(tid)?.waitingForIdle&&runtime.executionOwners.get(tid)?.agent===exec.agent)throw new BusinessError(409,'当前阶段仍在本会话执行，请完成当前阶段并结束本轮；不要重复调用run。自动流程会继续后续阶段。');
@@ -70,7 +70,7 @@ export function registerChatTools(ctx,link){
    const record=workflow.state==='running'?(await runtime.latestRecord(tid,workflow.stage))?.record:null;
    return {...await projectStatus(ctx,tid,link),...(record&&record.action_id===workflow.action_id?{instructions:record.prompt}:{})};
   }
-  const state=await runtime.state(tid);const payload={...args,request_id:idOf(exec),input_version:state.input_versions[args.kind],...(args.kind==='analyse'?{main_file:args.main_file??state.source_selection.main,supplements:args.supplements??state.source_selection.supplements.map(s=>s.file)}:{}),...(args.kind==='outline'?{page_target:args.page_target??null,numbering:args.numbering??'decimal'}:{})};delete payload.task_id;delete payload.resume;
+  const state=await runtime.state(tid);const payload={...args,request_id:idOf(exec),input_version:state.input_versions[args.kind],...(args.kind==='analyse'?{main_file:args.main_file??state.source_selection.main,supplements:args.supplements??state.source_selection.supplements.map(s=>s.file)}:{}),...(args.kind==='outline'?{page_target:args.page_target??null,numbering:args.numbering??'decimal'}:{})};delete payload.task_id;
   const action=await runtime.action(tid,payload,{agent:exec.agent});return {...await projectStatus(ctx,tid,link),instructions:action.instructions};
  });
  register('ooo_bidpliot_answer','根据当前项目真实questions提交具体答复。字段与当前callId和问题id逐项对应；回答后继续同一执行，若处于自动流程则继续后续阶段。',{

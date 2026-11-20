@@ -2,36 +2,33 @@
 from __future__ import annotations
 
 import re
+from copy import deepcopy
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
 from .. import artifact_store
 from .outline_reconciliation import (
-    ID, RANGE, covers, is_response_checklist, is_submission_copy, reference_ids,
-    submission_copy_error, title_key,
+    ID, reference_ids,
 )
 
 _MARKER = re.compile(r'^\s*(?:[-*+]\s+|#{1,6}\s+)')
 _CHECK = re.compile(r'^[【\[]\s*([√✓☑xX]?)\s*[】\]]\s*')
 _TAIL = re.compile(r'(?:[（(][^（）()]*[）)]|[；;。，,、\s])+$')
-_QUOTES = '《》「」【】'
 _LEAD_IN = re.compile(r'以下|如下|包括|组成')
-_STYLES = (('paren-cn', r'[（(][一二三四五六七八九十]+[）)]'), ('paren-num', r'[（(]\d+[）)]'),
-           ('cn', r'[一二三四五六七八九十]+[、.．]'), ('num-num', r'\d+[.．]\d+'), ('num', r'\d+[、.．)）]'),
-           ('check', r'[【\[]'))
+
 
 
 class ScorePlacement(BaseModel):
     score: str = Field(pattern=r'^S[1-9]\d*$', description='评分解读中的评分编号')
-    under: str = Field(description='所属业务章节标题，可指向 materials 中已登记的章节')
+    under: list[str] = Field(description='所属业务父章完整路径，从册名逐级填写；可指向 materials 新建节点，不能只填标题。现场评分留空数组。')
     title: str = Field(default='', description='简短的业务标题，保留响应主题，分值及评分细则放在概述')
     overview: str = Field(default='', description='一句话说明本章要响应的内容或证明要求')
 
 
 class Material(BaseModel):
     title: str = Field(min_length=1, description='原文要求提交的材料名称')
-    under: str = Field(description='所属清单条目的标题')
+    under: list[str] = Field(min_length=1, description='父节点的完整路径数组，从实际文件名开始逐级填写，例如 ["商务文件", "资格证明文件"]。直接放入文件时只填 ["商务文件"]；不用单个父章名称，不另套响应文件总节点。')
     kind: Literal['章节', '证明', '正文', '格式件'] = Field(description='业务父章填章节；已有证照和合同填证明；原格式件由台账绑定')
     source: int = Field(default=1, ge=1, description='来源编号，d1 填 1')
     start: int = Field(ge=1, description='提出该要求的原文起始行号；格式件填该格式标题所在行号')
@@ -46,11 +43,12 @@ class ChapterNote(BaseModel):
 
 class ObligationPlacement(BaseModel):
     obligation: ID
-    path: list[str] = Field(min_length=1, description='目录完整路径，从册名开始，逐级填写标题；绑定整册时仅填册名')
+    path: list[str] = Field(min_length=1, description='绑定已创建节点的实际完整路径。新节点先在 materials 明确创建；绑定失败不自动补建。第一项为实际册名，随后逐级使用完整标题，保留括号和冒号内容。绑定整册时仅填册名。')
+    source_path: list[str] | None = Field(default=None, min_length=2, description='模型确认是同一份实际材料、需要移动或融合已有节点时，填写该已有节点的完整来源路径。程序移到path；path已有节点时显式融合两者并保留子项和依据。不移动或融合时留空；不同包件/主体的同名材料不据名称合并。')
 
 
 def clean_title(line):
-    """A listed part's title: no list marker, numbering, trailing notes or punctuation."""
+    """Shorten a derived score heading, never a model-declared directory identity."""
     from ..tools.directory_direct import strip_title_number
     text = _MARKER.sub('', line.replace('**', '')).strip()
     check = _CHECK.match(text)
@@ -78,23 +76,37 @@ def score_title(text):
     return clean_title(topic) or topic.strip()
 
 
-def _style(raw):
-    """How a list line is numbered; a change of style inside one list marks a deeper level."""
-    indent = len(raw) - len(raw.lstrip())
-    text = _MARKER.sub('', raw).lstrip()
-    return next((name for name, pattern in _STYLES if re.match(pattern, text)), 'plain'), indent
-
-
-def _core(title):
-    return title.strip(_QUOTES + ' ')
-
-
 def _ref(source, start, end=None):
     return f'd{source}L{start}' + (f'-L{end}' if end and end != start else '')
 
 
+def _fused(target, origin):
+    """Apply an explicit model-directed fusion without losing either node's associations."""
+    result = deepcopy(target)
+    for field in ('evidence', 'template', 'scores', 'obligations'):
+        if target.get(field) or origin.get(field):
+            result[field] = list(dict.fromkeys([*target.get(field, []), *origin.get(field, [])]))
+    result['note'] = '；'.join(dict.fromkeys(filter(None, (target.get('note'), origin.get('note')))))
+    if target.get('applies') and origin.get('applies') and target['applies'] != origin['applies']:
+        raise ValueError('两个节点的适用状态不同，请模型明确保留的状态后再融合')
+    if origin.get('applies') and not result.get('applies'):
+        result['applies'] = origin['applies']
+    if origin.get('ordered_at') and not result.get('ordered_at'):
+        result['ordered_at'] = origin['ordered_at']
+    children = result.setdefault('children', [])
+    for child in origin.get('children', []):
+        matches = [item for item in children if item['title'] == child['title']]
+        if any(item == child for item in matches):
+            continue
+        if matches:
+            raise ValueError('同名子项内容或来源不同，请模型先明确子项取舍：' + child['title'])
+        children.append(deepcopy(child))
+    if children:
+        result['kind'] = '章节'
+    return result
+
+
 def compose(tid, session, scores, materials, obligations=(), notes=()):
-    from ..tools.validate_analysis import citation_ranges
     from . import lot_analysis, outline_contract, outline_requirements
 
     # Tool arguments arrive as plain dictionaries after schema validation.
@@ -104,110 +116,48 @@ def compose(tid, session, scores, materials, obligations=(), notes=()):
     notes = [ChapterNote.model_validate(item) for item in notes]
     saved = outline_contract._load(tid)
     deliverables = saved.get('deliverables')
-    if not deliverables:
+    if deliverables is None:
         raise ValueError('请先调用 write_source_deliverables 登记原文交付项')
     sources = lot_analysis.sources(tid)
     names = list(sources)
-    texts = [sources[name]['lines'] for name in names]
 
-    def lines(source, *numbers):
-        if source > len(texts):
-            raise ValueError(f'来源编号 d{source} 不存在，本轮来源共 {len(texts)} 个')
-        if any(number > len(texts[source - 1]) for number in numbers):
-            raise ValueError(f'd{source} 共 {len(texts[source - 1])} 行，行号超出范围')
-        return texts[source - 1]
-
-    files, index = {}, {}
-    branch = []
-    source_paths = {}
+    files = {}
+    from .outline_reconciliation import source_ranges
     for row in saved['structure']:
-        title = row['title']
-        if row['level'] == '文件':
-            file = {'evidence': row['evidence'].copy(), 'items': []}
-            files[title] = file
-            branch = [(title, file['items'], file)]
-            source_paths[(title,)] = None
+        path = row['path']
+        file = files.setdefault(path[0], {'evidence': [], 'items': []})
+        if len(path) == 1:
+            file['evidence'] = list(dict.fromkeys([*file['evidence'], *row['evidence']]))
             continue
-        level = int(row['level'])
-        branch = branch[:level]
-        kind = {'封面': '封面', '目录': '目录页', '目录页': '目录页'}.get(title, '正文')
-        if kind == '正文' and re.search(r'复印件|扫描件|影印件|截图', title):
-            kind = '证明'
-        node = {'kind': kind, 'title': title, 'evidence': row['evidence'].copy(),
-                'ordered_at': row['anchor'], 'children': []}
-        if level > 1:
-            owner = branch[-1][2]
-            owner['kind'] = '部分' if level == 2 else '章节'
-        branch[-1][1].append(node)
-        branch.append((title, node['children'], node))
-        source_paths[tuple(part[0] for part in branch)] = row['anchor']
-        index.setdefault(title, node)
+        owner = file
+        for depth, title in enumerate(path[1:], 1):
+            children = owner.get('items', owner.get('children', []))
+            node = next((child for child in children if child['title'] == title), None)
+            if node is None:
+                node = {'kind': {'封面': '封面', '目录': '目录页', '目录页': '目录页'}.get(title, '正文'),
+                        'title': title, 'evidence': [], 'children': []}
+                children.append(node)
+            if 'kind' in owner:
+                owner['kind'] = '章节'
+            if depth == len(path) - 1:
+                node['evidence'] = list(dict.fromkeys([*node['evidence'], *row['evidence']]))
+                refs = [ref for raw in row['evidence'] for ref in source_ranges(raw, names, sources)]
+                anchor = _ref(names.index(refs[0][0]) + 1, refs[0][1]) if refs else None
+                node['ordered_at'] = anchor
+            owner = node
 
-    # Bind source-ordered entries and volumes before the model supplies any extra placements.
-    canonical = {}
-    origin = {path: (names[int(source) - 1], int(line), int(line))
-              for path, anchor in source_paths.items() if anchor
-              for source, line, _ in [re.fullmatch(RANGE, anchor).groups()]}
-    for key, entry in deliverables.items():
-        if entry['state'] == '不适用':
-            continue
-        matches = [path for path in source_paths if title_key(path[-1]) == title_key(entry['title'])
-                   and (len(path) == 1) == (entry['kind'] == '文件')
-                   and (path not in origin or covers([origin[path]], entry['evidence']))]
-        if len(matches) == 1:
-            canonical[key] = matches[0]
-
-    for item in obligations:
-        expected = canonical.get(item.obligation)
-        entry = deliverables.get(item.obligation)
-        path = tuple(item.path)
-        if expected and path != expected:
-            return {'ok': False, 'saved': False, 'issues': [
-                f'{item.obligation} 按原文已绑定到 ' + ' / '.join(expected)
-            ]}
-        if entry and is_response_checklist(path[-1]) and not is_response_checklist(entry['title']):
-            return {'ok': False, 'saved': False, 'issues': [
-                f'{item.obligation}「{entry["title"]}」不能绑定到原文资料清单'
-            ]}
-    obligations = [item for item in obligations if item.obligation not in canonical]
-    obligations.extend(ObligationPlacement(obligation=key, path=path) for key, path in canonical.items())
-
-    def parent(name):
-        cleaned = clean_title(name) or name.strip()
-        if cleaned in index:
-            return index[cleaned]
-        close = [item for title, item in index.items() if _core(cleaned) and _core(cleaned) in title]
-        return close[0] if len(close) == 1 else None
+    declared = {item.obligation for item in obligations}
 
     def attach(owner, child):
         if 'items' in owner:
             owner['items'].append(child)
             return
-        owner.pop('template', None)
         if owner['kind'] != '部分':
             owner['kind'] = '章节'
         owner['children'].append(child)
 
-    unplaced = []
-    for item in materials:
-        lines(item.source, item.start, item.end)
-        owner = parent(item.under) or files.get(item.under)
-        title = clean_title(item.title) or item.title.strip()
-        if is_submission_copy(item.title) or is_submission_copy(title):
-            raise ValueError(submission_copy_error(item.title))
-        if item.end < item.start:
-            raise ValueError(f'「{title}」的依据末行不能早于首行')
-        if owner and (owner.get('title') or item.under) == title:
-            unplaced.append({'material': title, 'reason': '清单已有同名条目，交付项直接绑定该条目'})
-        elif not owner or owner.get('kind') == '格式件' or is_response_checklist(owner.get('title', '')):
-            unplaced.append({'material': title, 'reason': '所属条目不存在，或是不能加子章的表样、资料清单'})
-        elif all(child['title'] != title for child in owner.get('items', owner.get('children', []))):
-            reference = _ref(item.source, item.start, item.end)
-            child = {'kind': item.kind, 'title': title, 'evidence': [reference], 'children': [],
-                     'note': item.overview,
-                     **({'template': [reference]} if item.kind == '格式件' else {})}
-            attach(owner, child)
-            index.setdefault(title, child)
+    if not files:
+        files['响应文件'] = {'evidence': [], 'items': []}
 
     def locate(path):
         node = files.get(path[0])
@@ -218,33 +168,90 @@ def compose(tid, session, scores, materials, obligations=(), notes=()):
             node = matches[0] if len(matches) == 1 else None
         return node
 
+    unplaced, file_notes = [], []
+
+    def supplement(node, item, reference):
+        node['evidence'] = list(dict.fromkeys([*node['evidence'], reference]))
+        if 'items' in node:
+            if item.overview:
+                file_notes.append(f'{item.title}：{item.overview}')
+            return
+        node['kind'] = '章节' if node['children'] else item.kind
+        if item.overview:
+            node['note'] = '；'.join(dict.fromkeys(filter(None, (node.get('note'), item.overview))))
+
+    for item in materials:
+        owner = locate(item.under)
+        title = item.title.strip()
+        if owner and (owner.get('title') or item.under[-1]) == title:
+            supplement(owner, item, _ref(item.source, item.start, item.end))
+        elif not owner:
+            unplaced.append({'material': title, 'path': item.under, 'reason': '父节点完整路径不存在或不唯一；请按实际文件与目录逐级填写'})
+        else:
+            reference = _ref(item.source, item.start, item.end)
+            matches = [child for child in owner.get('items', owner.get('children', [])) if child['title'] == title]
+            if len(matches) > 1:
+                unplaced.append({'material': title, 'reason': '同级同名条目不唯一，请用要求编号和完整路径绑定'})
+                continue
+            if matches:
+                supplement(matches[0], item, reference)
+                continue
+            child = {'kind': item.kind, 'title': title, 'evidence': [reference], 'children': [],
+                     'note': item.overview}
+            attach(owner, child)
+
+    invalid_moves = set()
     for item in obligations:
-        entry = deliverables.get(item.obligation)
-        if not entry or entry['state'] == '可选' or entry['kind'] not in ('正文', '证明', '格式件'):
+        if not item.source_path or item.obligation not in deliverables:
             continue
-        title = entry['title']
+        origin = locate(item.source_path)
         target = locate(item.path)
-        if target and (len(item.path) == 1 or target.get('kind') in ('部分', '章节')):
-            # The model supplies the business parent; the ledger owns the leaf title.
-            if title_key(item.path[-1]) != title_key(title):
-                item.path = [*item.path, title]
-            elif not target.get('children') and 'items' not in target:
-                target['kind'] = entry['kind']
-                if entry['template']:
-                    target['template'] = reference_ids(names, entry['template'])
-        if len(item.path) < 2 or locate(item.path):
+        if origin is target and origin is not None:
             continue
-        owner = locate(item.path[:-1])
-        if (not owner or owner.get('kind') in ('格式件', '证明', '封面', '目录页')
-                or is_response_checklist(owner.get('title', ''))
-                or item.path[-1] != title):
+        owner = locate(item.path[:-1]) if len(item.path) > 1 else None
+        if (origin is None or owner is None or
+                item.path[:len(item.source_path)] == item.source_path):
+            invalid_moves.add(id(item))
+            unplaced.append({'obligation': item.obligation, 'source_path': item.source_path,
+                             'path': item.path, 'reason': '移动或融合的来源/目标路径无效，或目标位于来源节点内部'})
             continue
-        child = {'kind': entry['kind'], 'title': title, 'evidence': reference_ids(names, entry['evidence']),
-                 'children': []}
-        if entry['template']:
-            child['template'] = reference_ids(names, entry['template'])
-        attach(owner, child)
-        index.setdefault(title, child)
+        if target is not None:
+            try:
+                fused = _fused(target, origin)
+            except ValueError as error:
+                invalid_moves.add(id(item))
+                unplaced.append({'obligation': item.obligation, 'source_path': item.source_path,
+                                 'path': item.path, 'reason': str(error)})
+                continue
+            target.clear()
+            target.update(fused)
+        else:
+            origin['title'] = item.path[-1]
+            attach(owner, origin)
+        previous = locate(item.source_path[:-1])
+        previous.get('items', previous.get('children', [])).remove(origin)
+
+        # Other explicitly declared bindings may still use the node's former path.
+        for placement in obligations:
+            if placement.path[:len(item.source_path)] == item.source_path:
+                placement.path = [*item.path, *placement.path[len(item.source_path):]]
+        for score in scores:
+            if score.under[:len(item.source_path)] == item.source_path:
+                score.under = [*item.path, *score.under[len(item.source_path):]]
+
+    for item in obligations:
+        if id(item) in invalid_moves:
+            continue
+        entry = deliverables.get(item.obligation)
+        if (not entry or entry['state'] == '不适用' or
+                entry['state'] == '可选' and item.obligation not in declared or
+                entry['kind'] not in ('正文', '证明', '格式件')):
+            continue
+        target = locate(item.path)
+        if target and len(item.path) > 1 and not target.get('children'):
+            target['kind'] = entry['kind']
+            if entry['template']:
+                target['template'] = list(dict.fromkeys([*target.get('template', []), *reference_ids(names, entry['template'])]))
 
     groups = {}
 
@@ -282,7 +289,7 @@ def compose(tid, session, scores, materials, obligations=(), notes=()):
     first_file = next(iter(files.values()))
     listed = {item.score for item in scores}
     # On-site scores have no chapter to choose; they are registered without being asked for.
-    scores = [*scores, *(ScorePlacement(score=key, under='') for key, row in rows.items()
+    scores = [*scores, *(ScorePlacement(score=key, under=[]) for key, row in rows.items()
                          if row['落实方式'] == '现场' and key not in listed)]
     for item in scores:
         row = rows.get(item.score)
@@ -291,21 +298,17 @@ def compose(tid, session, scores, materials, obligations=(), notes=()):
             continue
         if item.score in placed or row['落实方式'] == '计算':
             continue
-        cited = list(citation_ranges(row['依据'], names, {'file': None}))
+        from .outline_reconciliation import source_ranges
+        cited = source_ranges(row['依据'], names, sources)
         evidence = [_ref(names.index(name) + 1, start, end) for name, start, end in cited]
         title = item.title.strip() or score_title(row['评分项'])
-        if is_submission_copy(title):
-            raise ValueError(submission_copy_error(title))
-        if len(title) > 36 or re.search(r'\d+\s*分|[。；\n]', title):
-            unplaced.append({'score': item.score, 'reason': '标题应为短业务名称，评分条件及分值写入 overview'})
-            continue
         if row['落实方式'] == '现场':
             first_file['items'].append({'kind': '现场', 'title': title, 'evidence': evidence,
                                         'applies': '评分', 'scores': [item.score]})
             placed.add(item.score)
             continue
-        owner = parent(item.under)
-        if not owner or is_response_checklist(owner['title']):
+        owner = locate(item.under) if item.under else None
+        if not owner or 'kind' not in owner:
             unplaced.append({'score': item.score, '评分项': row['评分项'], 'reason': '请使用实际业务章节作为评分父章'})
             continue
         if owner['kind'] == '格式件' or id(owner) in form_nodes:
@@ -328,11 +331,6 @@ def compose(tid, session, scores, materials, obligations=(), notes=()):
     missing = [{'score': key, '评分项': row['评分项']} for key, row in rows.items()
                if row['落实方式'] != '计算' and key not in placed and all(u.get('score') != key for u in unplaced)]
 
-    placeable = list(index)
-    if unplaced or missing:
-        return {'ok': False, 'saved': False, 'unplaced': unplaced, 'missing_scores': missing,
-                'placeable_under': placeable,
-                'next': '目录尚未保存。按 placeable_under 中的标题补全归属后，带上完整的 scores、materials 重新调用'}
     compilation = {'title': '投标编排', 'files': [
         {'title': name, 'evidence': file['evidence'], 'order': None, 'items': file['items']}
         for name, file in files.items()]}
@@ -350,43 +348,47 @@ def compose(tid, session, scores, materials, obligations=(), notes=()):
                  'obligations': [item.model_dump() for item in obligations], 'notes': [item.model_dump() for item in notes]}
     bound = set()
     for item in obligations:
+        if id(item) in invalid_moves:
+            continue
         matches = targets.get(tuple(item.path), [])
         entry = deliverables.get(item.obligation)
-        if not entry or item.obligation in bound or len(matches) != 1:
+        binding = (item.obligation, tuple(item.path))
+        if binding in bound:
+            continue
+        if not entry or len(matches) != 1:
             issue = f'{item.obligation} 的交付项或目录路径无效、重复或不唯一：' + ' / '.join(item.path)
-            return {'ok': False, 'saved': False, 'issues': [issue], 'directory_paths': [list(path) for path in targets]}
-        bound.add(item.obligation)
+            unplaced.append({'obligation': item.obligation, 'reason': issue})
+            continue
+        bound.add(binding)
         node = matches[0]
-        node.setdefault('obligations', []).append(item.obligation)
+        node['obligations'] = list(dict.fromkeys([*node.get('obligations', []), item.obligation]))
         node['evidence'].extend(reference_ids(names, entry['evidence']))
         if 'kind' in node:
-            if (not node['children'] and entry['kind'] in ('正文', '证明')
+            if entry['kind'] in ('部分', '章节'):
+                node['kind'] = entry['kind']
+            if (not node['children'] and entry['kind'] in ('正文', '证明', '格式件')
                     and node['kind'] in ('正文', '证明', '章节')):
                 node['kind'] = entry['kind']
             if entry['state'] in ('必交', '已触发'):
                 node['applies'] = '必交'
-            elif entry['state'] == '待确认':
-                node.update(applies='有条件', note=entry['note'])
+            elif entry['state'] in ('有条件', '待确认'):
+                node.update(applies='有条件', note='；'.join(dict.fromkeys(filter(None, (node.get('note'), entry['note'])))))
             elif entry['state'] == '不适用':
-                raise ValueError(f'{item.obligation}「{entry["title"]}」本轮不适用，请移除目录绑定')
+                node.update(applies='不适用', note='；'.join(dict.fromkeys(filter(None, (node.get('note'), entry['note'] or '模型标记本项不适用')))))
             elif entry['state'] == '可选' and not node.get('scores') and node['kind'] in ('正文', '证明', '格式件'):
                 node['applies'] = '可选'
-            if entry['note'] and not node.get('note'):
-                node['note'] = entry['note']
+            if entry['note'] and entry['note'] not in node.get('note', ''):
+                node['note'] = '；'.join(filter(None, (node.get('note'), entry['note'])))
         if entry['template']:
             expected = reference_ids(names, entry['template'])
-            if node.get('template') and set(node['template']) != set(expected):
-                raise ValueError(f'{item.obligation}「{entry["title"]}」的表样与交付台账不一致')
-            if node.get('kind') not in ('正文', '格式件', '财报', '封面') or node.get('children'):
-                raise ValueError(f'{item.obligation}「{entry["title"]}」须绑定到独立格式件')
             if node['kind'] == '正文':
                 node['kind'] = '格式件'
-            node['template'] = expected
-    file_notes = []
+            node['template'] = list(dict.fromkeys([*node.get('template', []), *expected]))
     for item in notes:
         matches = targets.get(tuple(item.path), [])
         if len(matches) != 1:
-            raise ValueError('节点概述的目录路径无效或不唯一：' + ' / '.join(item.path))
+            unplaced.append({'note': item.overview, 'path': item.path, 'reason': '节点概述尚未定位'})
+            continue
         node = matches[0]
         if node.get('applies') != '有条件':
             overview = ' '.join(item.overview.split())
@@ -406,5 +408,9 @@ def compose(tid, session, scores, materials, obligations=(), notes=()):
     value = outline_contract._load(tid)
     draft = outline_requirements.scaffold(outline_requirements.compilation_rows(tid, value['compilation']))
     outline = [re.sub(r'\s*::.*$', '', line) for line in draft.splitlines() if line.strip() and line != '## 目录']
-    return {**result, 'saved': True, 'outline': outline,
+    notices = []
+    if not saved['structure']:
+        notices.append('本轮未登记原文明示目录路径；请结合原文核对，不能将默认封面和目录视为内容齐全。')
+    return {**result, 'saved': True, 'outline': outline, 'directory_paths': [list(path) for path in targets],
+            'unplaced': unplaced, 'missing_scores': missing, 'notices': notices,
             'next': '核对目录层级和各节点说明后调用 assemble_tender 发布'}

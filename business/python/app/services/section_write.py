@@ -16,7 +16,7 @@ def destination(path):
     active = _active.get()
     if active is None:
         return path
-    target, staged, _, _ = active
+    target, staged, _, _, _ = active
     if path.resolve() != target:
         raise ValueError('单节写入目标发生变化，未保存')
     return staged
@@ -26,11 +26,19 @@ def assets_path(final):
     active = _active.get()
     if active is None:
         return final
-    _, staged, assets, root = active
+    _, staged, assets, root, _ = active
     relative = final.relative_to(root)
     candidate = staged.parent / 'assets' / relative
     assets[final] = candidate
     return candidate
+
+
+def source_result(event):
+    active = _active.get()
+    if active is None:
+        return False
+    active[4].append(event)
+    return True
 
 
 def execute(tid, relative, session, consumed_sources, replace, operation, tool_name):
@@ -44,12 +52,21 @@ def execute(tid, relative, session, consumed_sources, replace, operation, tool_n
             staged.write_bytes(original)
         before_hash = page_flow.file_hash(staged) if staged.is_file() else None
         assets = {}
-        token = _active.set((target.resolve(), staged, assets, artifact_store.work_dir(tid) / 'body/assets'))
+        events = []
+        token = _active.set((target.resolve(), staged, assets, artifact_store.work_dir(tid) / 'body/assets', events))
         try:
             result = operation()
         finally:
             _active.reset(token)
         if not staged.is_file() or page_flow.file_hash(staged) == before_hash or re.match(r'^\[[^\]]*失败\]', str(result)):
+            if events:
+                from . import source_insertions
+                with artifact_store.write_lock(), _docx_path_lock(target):
+                    if (target.read_bytes() if target.is_file() else None) != original:
+                        raise ValueError('正文已更新，请按当前原稿重新定位')
+                    value = build_state.read(tid)
+                    source_insertions.apply(tid, relative, value, events)
+                    build_state.save(tid, value)
             return result
         if tool_name == 'edit_docx':
             from .section_revalidation import _admission
@@ -86,6 +103,9 @@ def execute(tid, relative, session, consumed_sources, replace, operation, tool_n
             state_path = artifact_store.work_dir(tid) / 'body/.build-state.json'
             before_state = state_path.read_text() if state_path.is_file() else None
             value = build_state.read(tid)
+            if events:
+                from . import source_insertions
+                source_insertions.apply(tid, relative, value, events)
             source_usage.record_use(tid, value, relative, consumed_sources, replace)
             from .asset_usage import attach_reads
             # Validate prospective dependencies without publishing file or metadata.
@@ -113,7 +133,7 @@ def execute(tid, relative, session, consumed_sources, replace, operation, tool_n
                     build_state._record_write_locked(tid, section, value, session, replace)
                 elif consumed_sources:
                     build_state.save(tid, value)
-                if replace and original is not None:
+                if (replace or tool_name == 'docx_source_replace') and original is not None:
                     points = target.with_name(target.name + '.restorepoints')
                     points.mkdir(parents=True, exist_ok=True)
                     restore = points / (datetime.now().strftime('%Y%m%d%H%M%S%f') + '.bak')
