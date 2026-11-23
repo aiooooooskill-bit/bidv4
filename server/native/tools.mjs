@@ -247,7 +247,7 @@ export async function apply(ctx){
     if(!assignment||assignment.status!=='active')throw new Error('正文写手的章节分配已变化，无法确认本轮成果');
     const state=await business(ctx,'state',{task_id:taskId},{signal:exec.signal});
     const missing=unverifiedAssignments(assignment.section_paths,state.body_sections,assignment.action_id);
-    if(missing.length)throw new Error('正文子任务尚未完成实际文件写入：'+missing.join('、')+'；请仅补写这些章节，缺料也须建空节并加Word批注'+(summary.trim()?'\n写手说明：'+summary.slice(0,1400):''));
+    if(missing.length)throw new Error('正文子任务尚未完成实际文件写入：'+missing.join('、')+'；请仅补写这些章节，原件和格式件缺料须建空节并加Word批注，技术章节缺料推理撰写并批注'+(summary.trim()?'\n写手说明：'+summary.slice(0,1400):''));
    }
    return summary;
   }finally{try{await run?.dispose()}finally{releaseSlot?.();await releaseAssignment?.()}}
@@ -265,7 +265,7 @@ export async function apply(ctx){
   parameters:{items:{type:'array',required:true,items:{type:'object',properties:{path:{type:'string',required:true},outcome:{type:'string',required:true,enum:['modified','satisfied','incomplete']},explanation:{type:'string',required:true},evidence:{type:'array',required:true,items:{type:'string'}}},additionalProperties:false}}},
   output:{schema:{type:'json'},render:(_args,value)=>[{type:'text',text:JSON.stringify(value)}]},
   execute:async({items},exec)=>reviewChapters(ctx.bidBusiness,taskOf(exec.agent),exec.agent.session.id,items)});
- registerNative({name:'run_body_writers',description:'由程序按当前body/build/revise动作统一派发章节子Agent；revise按所选章明确事项定向修改，read_only只读核验。新的body动作生成所选章，不要求附加说明；同一动作及其继续链已完成章复用，build仅补未完成或明确变更章。未校验先校验，过期不自动覆盖。缺料留空并落实Word批注。',
+ registerNative({name:'run_body_writers',description:'由程序按当前body/build/revise动作统一派发章节子Agent；revise按所选章明确事项定向修改，read_only只读核验。新的body动作生成所选章，不要求附加说明；同一动作及其继续链已完成章复用，build仅补未完成或明确变更章。未校验先校验，过期不自动覆盖。原件和格式件缺料留空并落实Word批注；技术章节缺料推理撰写并批注。',
   parameters:{},output:{schema:{type:'string'},render:(_args,value)=>[{type:'text',text:value}]},async execute(_args,exec){
    const tid=taskOf(exec.agent),signal=exec.signal,latest=resolve(dataRoot,'actions',tid,'latest.json');
    const record=JSON.parse(await readFile(latest,'utf8'));

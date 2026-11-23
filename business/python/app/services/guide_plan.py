@@ -233,7 +233,8 @@ def _block_rows(base, block):
 def _gap(entry):
     proof = entry.get('need') == '公司原件'
     return [{**entry['base'], '用途': '原件证明' if proof else '技术整章', '材料': '—', '采用范围': '—',
-             '缺口': '尚未采用' + f"{entry['title']}{'原件' if proof else '的适用素材'}" + '；按实际检索结果核对，未匹配部分留空加Word批注'}]
+             '缺口': ('尚未采用' + entry['title'] + '原件；按实际检索结果核对，未匹配部分留空加Word批注' if proof else
+                    '未匹配' + entry['title'] + '的适用素材；按本项目要求推理撰写，并用Word批注说明撰写范围供核对')}]
 
 
 def rewrite_brief(section):
@@ -401,15 +402,15 @@ def plan(tid, session, choices):
             blocked.append(f'{path}：{error}')
     if blocked:
         return {'saved': False, 'blocked': True, 'issues': blocked}
-    used, notices = {}, []
+    used = {}
     for row in rows:
         if row['用途'] == '技术整章' and row['材料'].startswith('blk_'):
             path = row['章节路径']
             first = used.setdefault(row['材料'], path)
             if first != path:
-                message = f'{path} 与 {first} 采用同一素材，请按各章职责核对重复内容；本项不阻断保存'
-                if message not in notices:
-                    notices.append(message)
+                message = f'{path}：同一素材已在 {first} 采用，请为本节选择其他适用素材'
+                if message not in problems:
+                    problems.append(message)
     if problems:
         return {'saved': False, 'issues': problems}
     header = '| ' + ' | '.join(writing_plan.COLUMNS) + ' |\n|' + '---|' * len(writing_plan.COLUMNS)
@@ -435,5 +436,5 @@ def plan(tid, session, choices):
     problems = build_state.save_planned_guide(tid, session, record['action_id'], content, corrected=returned, assessments=reviews)
     if problems:
         return {'saved': False, 'blocked': True, 'issues': problems}
-    return {'saved': True, 'reselected': sorted(returned), 'message': '写作指引及依据已保存。', 'notices': notices,
+    return {'saved': True, 'reselected': sorted(returned), 'message': '写作指引及依据已保存。',
             'gaps': [f"{row['章节路径']}：{row['缺口']}" for row in rows if row['缺口'] != '—']}

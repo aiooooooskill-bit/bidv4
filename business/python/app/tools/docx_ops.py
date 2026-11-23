@@ -1659,8 +1659,8 @@ def docx_section_create(path: BodyDocxPath, title: str, markdown: str='', replac
     if markdown:
         from ..services.writing_plan import for_section
         planned = for_section(task_id, rel)
-        if not any(row['用途'] in {'事实填空', '排版', '用户授权撰写'} for row in planned):
-            return '[创建失败] 本节应复制所选原件/完整章节或批注缺口，不能用 Markdown 自行重写；请省略 markdown 建空节后按指引注入'
+        if not any(row['用途'] in {'事实填空', '排版', '用户授权撰写', '技术整章'} for row in planned):
+            return '[创建失败] 本节应插入所选原件或注入招标格式，不能用 Markdown 自行重写；请省略 markdown 建空节后按指引注入'
         if _word_template(task_id, rel):
             return '[创建失败] 本节为有 Word 原件的模板或附件填充节点，不能用 Markdown 重新编写。请省略 markdown 建空节；招标格式用 docx_source_inject 按完整格式区段注入，再用 edit_docx 只填必要空位，保留原文条款和表格；证明材料用 docx_image_insert 插入实际原件，缺料用批注。'
         try:
@@ -2332,13 +2332,13 @@ def docx_html_figure(dest: BodyDocxPath, html: str, after: str='', caption: str=
     用途：系统界面/功能页的原型图——模型只写 HTML，渲染由应用自带的前端 webview
     完成（隐藏 iframe + html2canvas，本机离线、零外部依赖）。适用于「方案节要展示
     系统长什么样」的场景；不适用于真实系统截图（那是 docx_image_insert 的事）。
-    仅用户明确要求新增原型图且已在本节指引说明时调用；素材已有图随整章注入，不重画。
+    方案需要展示系统界面时调用；素材已有图随整章注入，不重画。
     Args:
         dest: 目标节文件（相对任务 work/，须已用 docx_section_create 创建）
         html: 原型页 HTML——**全部样式内联**（<style> 或 style 属性），禁外链
                资源/字体/图片（外链会被内容安全策略拦掉，页面会缺件）、禁脚本
                （会被剥除）；≤100KB、建议 ≤150 行；写法示例见 section-writing.md
-               「界面原型」
+               「推理撰写」
         after: 插在该段落号之后（P 序号以 docx_section_read 视图为准，可带 P 前缀）；
                留空=追加到节末尾
         caption: 图片下方居中图注（如「审批模块界面原型」——不带编号，整本合册时
@@ -2677,8 +2677,7 @@ def docx_diagram_insert(dest: BodyDocxPath, kind: str, spec: dict, after: str=''
     （kind=flow——故障处置/审批流转/业务流程；渲染走 webview 光栅化出 PNG，模型
     只给 JSON 拓扑，程序翻译成 mermaid 文本）。**不适用**：纯叙述内容（加图不
     加分）、承诺函/函件类格式节。普通数据表（配置清单/对比矩阵）用建节 markdown 的
-    表格，不用本工具。按写作指引「图示」列的计划执行，计划外插图会在收尾
-    对账被点名。
+    表格，不用本工具。方案需要时调用，纯叙述内容不配图。
     Args:
         dest: 目标节文件（相对任务 work/，须已用 docx_section_create 创建）
         kind: layered（分层/组织架构）| gantt（甘特）| radial（中心辐射）|
