@@ -5,7 +5,7 @@ from ..services import build_state
 
 def build_preparation(stage: Literal['read', 'promises', 'outline_correction'] = 'read',
                       correction: str | None = None) -> str:
-    """读取实际要求、账本及制作上下文；承诺写完传promises登记；发现目录/账本漏项传outline_correction及具体correction，交回程序回修后继续。"""
+    """读取实际要求、账本及制作上下文；承诺写完传promises登记；发现目录/账本漏项传outline_correction及具体correction，交回程序回修后继续。outline_correction在目录增量制作期间不可用。"""
     import json
     tid = runctx.current_run().task_id
     if stage == 'outline_correction':
@@ -14,6 +14,10 @@ def build_preparation(stage: Literal['read', 'promises', 'outline_correction'] =
         record = active(tid, kinds=('guide', 'promises', 'body', 'build', 'revise'))
         if record.get('read_only') or not correction or not correction.strip():
             raise ValueError('目录回修需要本轮明确的章节、原文出处及修正事项；只读动作不能回修')
+        if build_state.read(tid).get('directory_update'):
+            raise ValueError('当前为目录增量制作，目录以用户保存的版本为准，程序目录回修无法保留人工节点，未登记。'
+                             '写作指引缺少章节选材行或选错材料时，用 run_preparation_writer(stage="guide") 补齐或 return_guide_material 退回；'
+                             '目录本身确有漏项或错误时继续完成其他章节，并在收尾汇报中点名，由用户在目录编辑器中修改。')
         record['outline_correction'] = correction.strip()
         root = config.data_dir() / 'actions' / tid
         for path in root.glob('*.json'):

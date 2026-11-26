@@ -209,6 +209,12 @@ def snapshot(tid, versions=None):
     ledger = section_deliverables(tid, current_sections) if current_sections and published_ledger(tid) else {}
     from . import writing_plan
     if planning['guide'] == 'ready':
+        covered = {row['章节路径'] for row in writing_plan.read(tid)}
+        uncovered = [s['path'] for s in current_sections if s['path'] not in covered]
+        if uncovered:
+            planning['guide'] = 'stale'
+            changes['guide'] = [path + '：写作指引缺少本章选材行' for path in uncovered]
+    if planning['guide'] == 'ready':
         by_path = {}
         for row in writing_plan.read(tid):
             if row['用途'] in ('原件证明', '技术整章') and row['材料'].startswith(('kb_', 'blk_')):
