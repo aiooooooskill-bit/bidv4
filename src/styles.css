@@ -277,4 +277,5 @@ a.bp-btn { text-decoration: none; display: inline-flex; align-items: center; jus
 .bp-confirm-actions .bp-btn{min-height:36px}
 @media(max-width:480px){.bp-confirm-dialog{padding:20px}.bp-confirm-actions{flex-direction:column-reverse}.bp-confirm-actions .bp-btn{width:100%}}
 
-html[data-platform="darwin"] .bp-top { padding-top: calc(10px + var(--dsh-frame-top-clearance, 0px)); padding-left: max(16px, var(--dsh-frame-leading-clearance, 0px)); }
+/* 宿主顶部条只需让出红绿灯高度（约 28px），不叠加整条 48px 留白。 */
+html[data-platform="darwin"] .bp-top { padding-top: max(10px, calc(var(--dsh-frame-top-clearance, 0px) - 20px)); padding-bottom: 6px; padding-left: max(16px, var(--dsh-frame-leading-clearance, 0px)); }
