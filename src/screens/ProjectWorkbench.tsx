@@ -1,4 +1,6 @@
 import {cachedProject,loadProject} from '../lib/projectSnapshot';
+import {PROJECTS_CHANGED_EVENT,touchesProjects} from '../lib/projectUpdates';
+import {useWorkbenchVisible} from '../lib/workbenchVisibility';
 import {LotSelection} from '../components/LotSelection';
 import {ProjectFiles} from '../components/ProjectFiles';
 import {WorkflowControls} from '../components/WorkflowControls';
@@ -33,7 +35,14 @@ export function ProjectWorkbench({tid,mode,onBack,onMode,onProject}:{tid:string;
  const active=useRef(true),sequence=useRef(0),actionLock=useRef(false),pending=useRef<{intent:string;payload:Record<string,unknown>;created_at:number;action_id:string}|null>(null);
  const load=useCallback(async(options?:{coalesce?:boolean})=>{const current=++sequence.current;try{const snapshot=await loadProject(tid,options?.coalesce),f=snapshot.flow;if(!active.current||current!==sequence.current)return;const attempt=pending.current;if(attempt&&f.execution?.action_id===attempt.action_id)pending.current=null;syncExecutionNotices(tid,f);setFlow(f);setSyncing(false);setSources(snapshot.sources);setArtifacts(snapshot.artifacts);setWork(snapshot.work);clearNotice(tid+':project-load')}catch(e){if(active.current&&current===sequence.current)reportError(e,{id:tid+':project-load',scope:tid,title:'项目读取未完成',version:'project-load',retry:()=>load()})}finally{if(active.current&&current===sequence.current)setLoading(false)}},[tid]);
  useEffect(()=>{active.current=true;void load({coalesce:true});return()=>{active.current=false;sequence.current++}},[load,mode]);
- useEffect(()=>{const changed=()=>void load({coalesce:true});window.addEventListener('ooo-bidpliot:changed',changed);return()=>window.removeEventListener('ooo-bidpliot:changed',changed)},[load]);
+ // 只在当前项目、父项目、子标包或同批标包有变化，或项目主会话（可能建在项目目录外）有活动时重读。
+ const related=useRef<{ids:string[];session:string|null}>({ids:[],session:null});related.current={ids:[tid,flow?.lot?.parent_id,...(flow?.lot_selection?.task_ids??[]),...(flow?.batch_workflow?.lot_ids??[])].filter((id):id is string=>!!id),session:flow?.session_id??null};
+ // 尚无主会话时不合并在途读取：首次绑定可能发生在上一批请求之后。
+ useEffect(()=>{const changed=(event:Event)=>{if(touchesProjects(event,related.current.ids,related.current.session))void load(related.current.session?{coalesce:true}:undefined)};window.addEventListener(PROJECTS_CHANGED_EVENT,changed);return()=>window.removeEventListener(PROJECTS_CHANGED_EVENT,changed)},[load]);
+ // 回到工作台或浏览器标签时补读一次：期间其他项目修改的共享主体资料等不会通过本项目会话通知。
+ const visible=useWorkbenchVisible(),wasVisible=useRef(visible);
+ useEffect(()=>{if(visible&&!wasVisible.current)void load();wasVisible.current=visible},[visible,load]);
+ useEffect(()=>{const page=globalThis.document,shown=()=>{if(!page.hidden&&wasVisible.current)void load()};page.addEventListener('visibilitychange',shown);return()=>page.removeEventListener('visibilitychange',shown)},[load]);
  useEffect(()=>{if(!syncing&&!['running','needs_input'].includes(flow?.execution?.state??'')&&flow?.workflow?.state!=='running'&&flow?.batch_workflow?.state!=='running')return;const id=setInterval(()=>void load({coalesce:true}),3000);return()=>clearInterval(id)},[flow?.execution?.state,flow?.workflow?.state,flow?.batch_workflow?.state,syncing,load]);
  const mainFile=flow?.source_selection.main??'',supplements=flow?.source_selection.supplements.map(s=>s.file)??[];
  const disabled=!flow||busy||syncing||['running','needs_input'].includes(flow?.batch_workflow?.state??'')||flow.workflow?.state==='running'||flow.execution?.state==='running'||flow.execution?.state==='needs_input';

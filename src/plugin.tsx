@@ -8,7 +8,7 @@ import readerCss from "./reader.css";
 import workspaceCss from "./workspace.css";
 import {startRenderService} from './lib/renderService';
 import {startBusinessLinks} from './lib/businessLinks';
-import {startProjectUpdates} from './lib/projectUpdates';
+import {startProjectUpdates,PROJECTS_CHANGED_EVENT} from './lib/projectUpdates';
 import tokensCss from '../docs/ui/tokens.css';
 import libraryCss from './library.css';
 const cssText=tokensCss+baseCss+readerCss+workspaceCss+libraryCss;
@@ -77,7 +77,7 @@ export function apply(ctx: ClientContext): void {
   ctx.effect(() => { mountStyle(); return unmountStyle; }, "ooo-bidpliot: style");
   ctx.effect(startRenderService, 'ooo-bidpliot: document rendering');
   ctx.effect(startBusinessLinks, 'ooo-bidpliot: authenticated document links');
-  ctx.effect(() => startProjectUpdates((ctx.get('sessions') as {list:Parameters<typeof startProjectUpdates>[0]}).list,()=>window.dispatchEvent(new Event('ooo-bidpliot:changed'))), 'ooo-bidpliot: shared project updates');
+  ctx.effect(() => startProjectUpdates((ctx.get('sessions') as {list:Parameters<typeof startProjectUpdates>[0]}).list,change=>window.dispatchEvent(new CustomEvent(PROJECTS_CHANGED_EVENT,{detail:change}))), 'ooo-bidpliot: shared project updates');
   ctx.effect(() => {
     const openExecution=(event:Event)=>{
       const {sessionId}=(event as CustomEvent<{sessionId:string}>).detail;
