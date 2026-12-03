@@ -211,6 +211,7 @@ def apply(doc, selected, elements=None, *, headings=False):
         black(style.element.get_or_add_rPr())
         paragraph(style.element,spec)
         style.font.bold=True
+        style.font.italic = False
         style.paragraph_format.keep_with_next=True
         ol=style.element.get_or_add_pPr().find(qn('w:outlineLvl'))
         if ol is None:ol=OxmlElement('w:outlineLvl');style.element.get_or_add_pPr().append(ol)
@@ -221,6 +222,7 @@ def apply(doc, selected, elements=None, *, headings=False):
             if twin is not None:
                 fonts(twin.element.get_or_add_rPr(),spec['font'],spec['font_size'])
                 black(twin.element.get_or_add_rPr())
+                twin.font.italic = False
     if elements is None:return
     # 原件中的短图注常使用正文样式；与紧随的独立图片同页，避免图注落在上一页。
     for previous, following in zip(elements, elements[1:]):
@@ -250,8 +252,16 @@ def apply(doc, selected, elements=None, *, headings=False):
             spec=body
             if level:
                 spec={**body,'font':'黑体','font_size':{1:16,2:15,3:14}.get(level,12),**selected.get(f'heading{level}',{})}
-                rpr = p.get_or_add_pPr().find(qn('w:rPr'))
+                ppr = p.get_or_add_pPr()
+                outline = ppr.find(qn('w:outlineLvl'))
+                normalize_italic = outline is None or outline.get(qn('w:val')) != '9'
+                rpr = ppr.find(qn('w:rPr'))
                 if rpr is not None: black(rpr)
                 for run in p.iter(qn('w:r')):
-                    black(run.get_or_add_rPr())
+                    run_properties = run.get_or_add_rPr()
+                    black(run_properties)
+                    if normalize_italic:
+                        for tag in ('w:i', 'w:iCs'):
+                            for node in run_properties.findall(qn(tag)):
+                                run_properties.remove(node)
             paragraph(p,spec)

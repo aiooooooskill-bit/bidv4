@@ -79,14 +79,10 @@ def insert_toc(doc, anchor, entries):
     ol=OxmlElement('w:outlineLvl');ol.set(qn('w:val'),'9');heading._p.get_or_add_pPr().append(ol)
     elements=[heading._p]
     rows=[]
-    headings=[p for p in doc.paragraphs if p.style.name.startswith('Heading ') and
-              p._p.find('./'+qn('w:pPr')+'/'+qn('w:outlineLvl')) is None]
     start=max([int(x.get(qn('w:id'))) for x in doc.element.body.iter(qn('w:bookmarkStart')) if (x.get(qn('w:id')) or '').isdigit()]+[0])+1
-    used=set()
-    for prefix,title,depth in entries:
+    for prefix,title,depth,hit in entries:
         if depth>3:continue
         text=(prefix+title).strip()
-        hit=next((p for p in headings if id(p._p) not in used and p.text.strip()==title.strip()),None)
         p=doc.add_paragraph(style=f'toc {depth}')
         p.paragraph_format.left_indent=Cm(.74*(depth-1))
         p.paragraph_format.right_indent=Pt(0)
@@ -104,7 +100,7 @@ def insert_toc(doc, anchor, entries):
                 p.add_run()._r.append(e)
         p.add_run(text)
         if hit is not None:
-            used.add(id(hit._p));name=f'_TenderHeading{start}';bookmark(hit._p,name,start);start+=1
+            name=f'_TenderHeading{start}';bookmark(hit,name,start);start+=1
             p.add_run('\t');field(p,'PAGEREF '+name+' \\h','')
             value=p._p.findall('.//'+qn('w:t'))[-1]
             rows.append({'title':text,'depth':depth,'name':name,'value':value})

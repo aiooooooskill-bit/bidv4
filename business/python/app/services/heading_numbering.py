@@ -111,20 +111,32 @@ class HeadingNumbering:
             return '第' + chinese(self.counters[1]) + '章 '
         return '.'.join(str(self.counters[index]) for index in range(1, depth + 1)) + ' '
 
-    def subheads(self, elements, depth, self_numbered):
+    def subheads(self, elements, depth, self_numbered, *, excluded_headings=()):
         """所有参与编号的标题共享原生列表，上级增删时子级随正文实际位置改变。"""
         style_levels = {self.document.styles[f'Heading {level}'].style_id: level for level in range(1, 10)}
         for element in elements:
-            paragraphs = ([element] if element.tag == qn('w:p') else []) + element.findall('.//' + qn('w:p'))
-            for paragraph in paragraphs:
-                style = paragraph.find('./' + qn('w:pPr') + '/' + qn('w:pStyle'))
+            for paragraph in element.iter(qn('w:p')):
+                properties = paragraph.pPr
+                if properties is None:
+                    continue
+                style = properties.find(qn('w:pStyle'))
                 level = style_levels.get(style.get(qn('w:val'))) if style is not None else None
+                if paragraph in excluded_headings:
+                    # numId=0 禁用编号，自定义样式无需匹配编号级别。
+                    assign(paragraph, 0, level or 1)
+                    continue
                 if level is None:
+                    continue
+                if next(paragraph.iterancestors(qn('w:tbl')), None) is not None:
+                    assign(paragraph, 0, level)
                     continue
                 if depth:
                     strip_heading_prefix(paragraph)
                 text = ''.join(t.text or '' for t in paragraph.iter(qn('w:t'))).strip()
-                if self.scheme == 'none' or not depth or level <= depth or level > 4 or self_numbered.match(text):
+                if self.scheme == 'none' or level <= depth or not depth or self_numbered.match(text):
                     assign(paragraph, 0, level)
                     continue
+                for tag in ('w:ind', 'w:jc'):
+                    for node in properties.findall(qn(tag)):
+                        properties.remove(node)
                 self.heading(paragraph, level)

@@ -549,122 +549,98 @@ def _accept_revisions_inplace(el) -> bool:
                 parent.append(parse_xml(f"<w:p {nsdecls('w')}/>"))
     return True
 
+
+_HEAD_LEVEL_NAME = re.compile(r'heading ([1-9])', re.I)
+
+
+def _outline_heading_level(outline) -> int | None:
+    if outline is None:
+        return None
+    try:
+        value = int(outline.get(qn('w:val'), '-1'))
+    except ValueError:
+        return None
+    return value + 1 if 0 <= value <= 8 else None
+
+
+def _src_heading_level(style_el) -> int | None:
+    """优先读取样式继承链上生效的大纲级别，其次识别内建标题名。"""
+    styles = style_el.getparent()
+    current = style_el
+    seen = set()
+    while current is not None and current not in seen:
+        seen.add(current)
+        outline = current.find('./' + qn('w:pPr') + '/' + qn('w:outlineLvl'))
+        if outline is not None:
+            level = _outline_heading_level(outline)
+            if level is not None:
+                return level
+            break
+        base = current.find(qn('w:basedOn'))
+        if base is None:
+            break
+        current = _find_by_id(styles, 'w:style', 'w:styleId', base.get(qn('w:val')))
+    name = style_el.find(qn('w:name'))
+    match = _HEAD_LEVEL_NAME.fullmatch(name.get(qn('w:val'), '') if name is not None else '')
+    return int(match.group(1)) if match else None
+
+
 def _style_is_heading_like(style_el) -> bool:
-    """样式是否「标题类」（`_heading_style_ids` 与样式迁移剥编号共用判据）：
-    段落样式名含 heading/标题（大小写不敏感，改名变体 heading 5 2 天然命中）、
-    或样式定义自带 outlineLvl（素材迁入的自定义标题样式多带）。"""
-    name_el = style_el.find(qn('w:name'))
-    name = (name_el.get(qn('w:val')) or '').lower() if name_el is not None else ''
-    ppr = style_el.find(qn('w:pPr'))
-    has_outline = ppr is not None and ppr.find(qn('w:outlineLvl')) is not None
-    return 'heading' in name or '标题' in name or has_outline
+    """标题识别与迁入样式的编号清理共用 Word 大纲级别判据。"""
+    return _src_heading_level(style_el) is not None
+
 
 def _heading_style_ids(doc: Document) -> set[str]:
-    """样式表里大纲标题样式的 styleId 集（判据见 `_style_is_heading_like`）。
-    Word 导航窗格与自动目录按样式的大纲层级取条目。"""
-    ids: set[str] = set()
-    for style in doc.styles:
-        if style.type != WD_STYLE_TYPE.PARAGRAPH or not style.style_id:
-            continue
-        if _style_is_heading_like(style.element):
-            ids.add(style.style_id)
-    return ids
+    """样式表里大纲标题样式的 styleId 集。"""
+    return {
+        style.style_id for style in doc.styles
+        if style.type == WD_STYLE_TYPE.PARAGRAPH and style.style_id and _style_is_heading_like(style.element)
+    }
 
-def _demote_extra_headings(doc: Document, elements) -> int:
-    """树外标题摘出大纲：拷入元素里会进大纲的段落显式设 outlineLvl=9（正文级）
-    ——整本导航窗格/自动目录只剩合册器按树发的章节骨架（发标题的树对账已定，
-    拷入面全是树外内容：节内小标题、素材自带章标题等）。
-    判据两形态（2026-09-13 批扩）：命中标题样式的段落（pStyle∈标题样式集），与
-    直接挂 outlineLvl<9 的段落（无标题样式、Word 里手点大纲级别的形态——招标
-    格式件常见；`_strip_copy_residue` 已在拷贝入口剥，此处兜底存量/其他路径）。
-    只改段落大纲层级，样式不动——视觉（字体字号缩进）零变化。"""
-    if not elements:
-        return 0
+
+def _demote_extra_headings(doc: Document, elements, *, all_headings: bool) -> set:
+    """表内标题、封面和非正文节的标题设为正文大纲级别，保留段落样式。"""
     heading_ids = _heading_style_ids(doc)
-    if not heading_ids:
-        return 0
-    demoted = 0
+    demoted = set()
     for el in elements:
-        for p in ([el] if el.tag == qn('w:p') else []) + el.findall('.//' + qn('w:p')):
-            ppr = p.find(qn('w:pPr'))
-            pstyle = ppr.find(qn('w:pStyle')) if ppr is not None else None
-            style_heading = pstyle is not None and (pstyle.get(qn('w:val')) or '') in heading_ids
-            direct = ppr.find(qn('w:outlineLvl')) if ppr is not None else None
-            direct_lvl = 9
-            if direct is not None:
-                try:
-                    direct_lvl = int(direct.get(qn('w:val')) or '9')
-                except ValueError:
-                    direct_lvl = 9
-            if not style_heading and direct_lvl >= 9:
+        for p in el.iter(qn('w:p')):
+            if not all_headings and next(p.iterancestors(qn('w:tbl')), None) is None:
                 continue
-            if ppr is None:
-                ppr = parse_xml(f"<w:pPr {nsdecls('w')}/>")
-                p.insert(0, ppr)
-            for old in ppr.findall(qn('w:outlineLvl')):
-                ppr.remove(old)
-            node = parse_xml(f"""<w:outlineLvl {nsdecls('w')} w:val="9"/>""")
-            anchor = None
-            for tail in (qn('w:rPr'), qn('w:sectPr'), qn('w:pPrChange')):
-                anchor = ppr.find(tail)
-                if anchor is not None:
-                    break
-            if anchor is not None:
-                anchor.addprevious(node)
-            else:
-                ppr.append(node)
-            demoted += 1
+            pstyle = p.find('./' + qn('w:pPr') + '/' + qn('w:pStyle'))
+            if pstyle is None or pstyle.get(qn('w:val')) not in heading_ids:
+                continue
+            p.pPr.get_or_add_outlineLvl().set(qn('w:val'), '9')
+            demoted.add(p)
     return demoted
-_HEAD_LEVEL_NAME = re.compile('(?:heading|标题)\\s*([1-9])', re.I)
 
-def _src_heading_level(src_doc: Document, sid: str) -> int:
-    """源标题样式的标题级别：样式名 heading N/标题 N（含改名变体 "heading 5 2"）
-    取首现 N；无名次取样式 outlineLvl+1；都无按 2（节内小标题最常见级）。"""
-    style = _find_by_id(src_doc.styles.element, 'w:style', 'w:styleId', sid)
-    if style is None:
-        return 2
-    name_el = style.find(qn('w:name'))
-    m = _HEAD_LEVEL_NAME.search(name_el.get(qn('w:val')) or '' if name_el is not None else '')
-    if m:
-        return max(1, min(int(m.group(1)), 9))
-    ppr = style.find(qn('w:pPr'))
-    ol = ppr.find(qn('w:outlineLvl')) if ppr is not None else None
-    if ol is not None:
-        try:
-            return max(1, min(int(ol.get(qn('w:val')) or '1') + 1, 9))
-        except ValueError:
-            pass
-    return 2
 
-def _restyle_subhead_levels(out: Document, elements, src_doc: Document, heading_ids: set[str], depth: int) -> int:
-    """素材内部标题按树深降级为内建标题样式；编号由原生多级列表统一处理。
+def _restyle_subhead_levels(out: Document, elements, src_doc: Document, heading_ids: set[str], depth: int) -> set:
+    """表外标题按源大纲的上下级关系紧接父节，纳入整本大纲与标题编号。
 
-    原文不加编号字符串，树外标题的大纲收录策略仍由 _demote_extra_headings 控制。
+    每个标题只比最近的上级标题深一级，源文档跳级（如 2 级下直接 4 级）不产生断档。
     """
-    if not elements or not heading_ids:
-        return 0
     level_cache: dict[str, int] = {}
-    target_cache: dict[int, str | None] = {}
-    moved = 0
+    style_refs = {}
+    parents: list[tuple[int, int]] = []
     for el in elements:
-        for p in ([el] if el.tag == qn('w:p') else []) + el.findall('.//' + qn('w:p')):
-            ppr = p.find(qn('w:pPr'))
-            ps = ppr.find(qn('w:pStyle')) if ppr is not None else None
+        for p in el.iter(qn('w:p')):
+            if next(p.iterancestors(qn('w:tbl')), None) is not None:
+                continue
+            ps = p.find('./' + qn('w:pPr') + '/' + qn('w:pStyle'))
             sid = ps.get(qn('w:val')) if ps is not None else None
             if sid not in heading_ids:
                 continue
             if sid not in level_cache:
-                level_cache[sid] = _src_heading_level(src_doc, sid)
-            target = max(2, min(depth + level_cache[sid] - 1, 9))
-            if target not in target_cache:
-                tid = _style_id_by_name(out, f'heading {target}')
-                target_cache[target] = tid or _style_id_by_name(out, f'标题 {target}')
-            tid = target_cache[target]
-            if not tid:
-                continue
-            ps.set(qn('w:val'), tid)
-            moved += 1
-    return moved
+                style = _find_by_id(src_doc.styles.element, 'w:style', 'w:styleId', sid)
+                level_cache[sid] = _src_heading_level(style)
+            source = level_cache[sid]
+            while parents and parents[-1][0] >= source:
+                parents.pop()
+            target = min((parents[-1][1] if parents else depth) + 1, 9)
+            parents.append((source, target))
+            ps.set(qn('w:val'), out.styles[f'Heading {target}'].style_id)
+            style_refs[ps] = target
+    return set(style_refs)
 
 
 def _comment_texts(doc: Document) -> dict[int, str]:
@@ -894,33 +870,24 @@ def _remove_leading_page_breaks(elements) -> None:
             }:
                 return
 
-def _strip_copy_residue(el, heading_ids: set[str] | None=None) -> None:
-    """拷入卫生（2026-09-13 目录乱号批；2026-09-16 批扩标题编号剥除）：剥段落
-    直接挂的大纲级别与 Word 内部书签；标题类段落整棵剥自动编号。
+def _strip_copy_residue(el, heading_ids: set[str]) -> None:
+    """移除源文档直挂的大纲级别与 Word 内部书签，保留普通书签。
 
-    大纲级别是导航元数据不是版式——「保真拷贝」不含它：招标格式件/素材段落带着
-    直挂 outlineLvl 进来，轻则导航出现树外条目，重则写手在该段里改写文本后整段
-    正文混进大纲（实测 P469 形态）。节内小标题要走 Heading 样式（视图可见）。
-    `_` 前缀书签（_Toc/_Ref…）指向源文档自己的目录/交叉引用域，我们的文档没有
-    这些域——死引用留着无意义，同段拷进多个节还会造成书签 id 重复（Word 严格
-    校验可能弹修复）；普通书签保留。
-    编号剥除（heading_ids 传入时生效）：标题类段落（pStyle∈源文档标题样式集，
-    或直挂 outlineLvl）直挂的 numPr 整棵剥——素材多级编号标题拷进节/整本会按
-    素材内部层级渲染（实测 6.1 下「1.1.2.4.1 数据项定义」）；迁入样式侧的编号
-    在 `_merge_missing_styles` 同步剥。正文列表（非标题段）不动，保真如旧——
-    「节内小标题不自动编号」铁则从「合册不加号」扩展到「拷入的号也摘掉」。"""
+    同时移除标题段与直挂大纲段的源编号。
+    合册按整本大纲重排正文标题并分配编号，正文列表保留原编号引用。
+    """
     paras = [el] if el.tag == qn('w:p') else []
     paras += el.findall('.//' + qn('w:p'))
     for p in paras:
         ppr = p.find(qn('w:pPr'))
         if ppr is None:
             continue
-        direct_outline = ppr.find(qn('w:outlineLvl')) is not None
-        if heading_ids is not None:
-            pstyle = ppr.find(qn('w:pStyle'))
-            if direct_outline or (pstyle is not None and (pstyle.get(qn('w:val')) or '') in heading_ids):
-                for numpr in ppr.findall(qn('w:numPr')):
-                    ppr.remove(numpr)
+        outline = ppr.find(qn('w:outlineLvl'))
+        direct_heading = _outline_heading_level(outline) is not None
+        pstyle = ppr.find(qn('w:pStyle'))
+        if direct_heading or (pstyle is not None and pstyle.get(qn('w:val')) in heading_ids):
+            for numpr in ppr.findall(qn('w:numPr')):
+                ppr.remove(numpr)
         for ol in ppr.findall(qn('w:outlineLvl')):
             ppr.remove(ol)
     starts = [b for b in el.iter(qn('w:bookmarkStart')) if (b.get(qn('w:name')) or '').startswith('_')]
@@ -1208,9 +1175,10 @@ def _merge_missing_numbering(src_doc: Document, dst_doc: Document, elements, sty
                 n.set(qn('w:val'), remap[v])
     return moved
 
-def _merge_missing_styles(src_doc: Document, dst_doc: Document, elements) -> tuple[int, dict[str, str]]:
+def _merge_missing_styles(src_doc: Document, dst_doc: Document, elements, *, target_style_refs=()) -> tuple[int, dict[str, str]]:
     """把元素引用而目标缺定义的样式（段落/字符/表格样式）从源拷过来。
 
+    target_style_refs 已指向目标样式，不参与源样式迁移或重映射。
     元素级拷贝沿用源文档样式引用——目标缺定义时 Word 回退默认样式，自定义样式
     （带编号的标题、特殊字体段落）会丢观感。依赖链（basedOn/link/next 指向的
     样式、样式自身的编号引用）递归补齐；源也没有的（如内建样式 id 差异）不硬造。
@@ -1228,7 +1196,7 @@ def _merge_missing_styles(src_doc: Document, dst_doc: Document, elements) -> tup
       解析路径，同名并存会让素材的编号/格式挂到全部同名段落；改名只断名字
       合并路径，styleId 绑定与观感不变。
     - **迁入标题样式剥编号**（2026-09-16，「素材自有编号保真」拍板收窄）：标题类
-      段落样式（`_style_is_heading_like`，改名变体天然命中）迁入时剥掉样式定义
+      段落样式（`_style_is_heading_like`）迁入时剥掉样式定义
       里的 numPr——样式级编号与段落直挂 numPr（拷入卫生层剥）是素材编号标题的
       两条通道，只剥段落级=样式照旧出号。在下方编号迁移触发前剥，仅被标题样式
       引用的编号定义随之不再迁入（numbering.xml 不留孤儿）；正文列表样式不命中
@@ -1241,7 +1209,13 @@ def _merge_missing_styles(src_doc: Document, dst_doc: Document, elements) -> tup
     dst_root = dst_doc.styles.element
     have_ids = {s.get(qn('w:styleId')) for s in dst_root.findall(qn('w:style'))}
     have_names = {_style_name(s).lower() for s in dst_root.findall(qn('w:style')) if _style_name(s)}
-    pending = {r.get(qn('w:val')) for el in elements for tag in ('w:pStyle', 'w:rStyle', 'w:tblStyle') for r in el.findall('.//' + qn(tag)) if r.get(qn('w:val'))}
+    pending = {
+        r.get(qn('w:val'))
+        for el in elements
+        for tag in ('w:pStyle', 'w:rStyle', 'w:tblStyle')
+        for r in el.iter(qn(tag))
+        if r.get(qn('w:val')) and r not in target_style_refs
+    }
     id_remap: dict[str, str] = {}
     migrated: list = []
     visited: set[str] = set()
@@ -1263,6 +1237,7 @@ def _merge_missing_styles(src_doc: Document, dst_doc: Document, elements) -> tup
         new_style = deepcopy(src_style)
         new_style.set(qn('w:styleId'), new_sid)
         new_style.attrib.pop(qn('w:default'), None)
+        is_heading = src_style.get(qn('w:type')) == 'paragraph' and _style_is_heading_like(src_style)
         name = _style_name(new_style)
         if name:
             if name.lower() in have_names:
@@ -1271,8 +1246,12 @@ def _merge_missing_styles(src_doc: Document, dst_doc: Document, elements) -> tup
                     k += 1
                 name = f'{name} {k}'
                 new_style.find(qn('w:name')).set(qn('w:val'), name)
+                if is_heading:
+                    # 改名后标题的级别由大纲属性承载。
+                    outline = new_style.get_or_add_pPr().get_or_add_outlineLvl()
+                    outline.set(qn('w:val'), str(_src_heading_level(src_style) - 1))
             have_names.add(name.lower())
-        if new_style.get(qn('w:type')) == 'paragraph' and _style_is_heading_like(new_style):
+        if is_heading:
             style_ppr = new_style.find(qn('w:pPr'))
             if style_ppr is not None:
                 for numpr in style_ppr.findall(qn('w:numPr')):
@@ -1293,7 +1272,7 @@ def _merge_missing_styles(src_doc: Document, dst_doc: Document, elements) -> tup
             for tag in ('w:pStyle', 'w:rStyle', 'w:tblStyle', 'w:basedOn', 'w:link', 'w:next'):
                 for r in el.findall('.//' + qn(tag)):
                     v = r.get(qn('w:val'))
-                    if v in id_remap:
+                    if v in id_remap and r not in target_style_refs:
                         r.set(qn('w:val'), id_remap[v])
     if migrated:
         _merge_missing_numbering(src_doc, dst_doc, migrated, style_id_remap=id_remap)
@@ -3306,7 +3285,7 @@ def docx_assemble_volume() -> str:
         dup_content: list[tuple[str, str]] = []
         self_volumed: list[str] = []
         placeholders: list[str] = []
-        toc_entries: list[tuple[str, str, int]] = []
+        toc_entries: list = []
         checklist_anchors = []
         included = []
         toc_anchor = None
@@ -3336,12 +3315,12 @@ def docx_assemble_volume() -> str:
             if rel_src not in checklists and not is_container and mode in body_contract.NON_PROSE_DELIVERY and not (wroot / rel_src).is_file():
                 unfilled.append((title, depth))
                 if not is_cover:
-                    toc_entries.append(('', f'{title}（另附）', depth))
+                    toc_entries.append(('', f'{title}（另附）', depth, None))
                 continue
             if not is_cover:
                 h = out.add_heading(title, min(depth, 9))
                 prefix = numberer.heading(h._p, min(depth, 9))
-                toc_entries.append((prefix, title, depth))
+                toc_entries.append((prefix, title, depth, h._p))
                 if depth == 1:
                     h.paragraph_format.page_break_before = True
             if rel_src in checklists:
@@ -3411,22 +3390,23 @@ def docx_assemble_volume() -> str:
             if copy_issues:
                 return '[合册失败] ' + title + '：' + '；'.join(copy_issues)
             merged_receipts.append(expected_copy)
-            if not (is_cover or mode in body_contract.NON_PROSE_DELIVERY):
-                n_sub += _restyle_subhead_levels(out, copied, src, src_heading_ids, depth)
+            subhead_depth = 0 if is_cover or mode in body_contract.NON_PROSE_DELIVERY else depth
+            target_style_refs = _restyle_subhead_levels(out, copied, src, src_heading_ids, depth) if subhead_depth else set()
+            n_sub += len(target_style_refs)
             if is_cover:
                 document_format.preserve_cover(src,copied)
                 document_pagination.clear_cover_breaks(copied)
             _remap_copied_bookmarks(out, copied)
-            _style_n, style_remap = _merge_missing_styles(src, out, copied)
+            _style_n, style_remap = _merge_missing_styles(src, out, copied, target_style_refs=target_style_refs)
             if h is not None:
                 _remove_leading_page_breaks(copied)
                 if leading_copies and h.paragraph_format.page_break_before:
                     document_pagination.start_page(leading_copies[0])
                     h.paragraph_format.page_break_before = False
             _merge_missing_numbering(src, out, copied, style_id_remap=style_remap)
-            _demote_extra_headings(out, copied)
+            excluded_headings = _demote_extra_headings(out, copied, all_headings=not subhead_depth)
             # 迁移素材编号后再分配整册编号，避免误把输出列表当作源列表重映射。
-            numberer.subheads(copied, depth if not (is_cover or mode in body_contract.NON_PROSE_DELIVERY) else 0, _SELF_NUMBERED)
+            numberer.subheads(copied, subhead_depth, _SELF_NUMBERED, excluded_headings=excluded_headings)
             cap_ids = _caption_style_ids(src)
             if cap_ids:
                 n_cap += _renumber_captions(copied, cap_ids, max(numberer.counters[1], 1), cap_counters, numberer_scheme != 'none')
@@ -3522,7 +3502,7 @@ def docx_assemble_volume() -> str:
         if n_cap:
             bits += f'（图注/表题编号 {n_cap} 处）'
         if n_sub:
-            bits += f'（节内小标题降级 {n_sub} 段）'
+            bits += f'（节内小标题重排 {n_sub} 段）'
         if missing:
             bits += f"；缺失 {len(missing)} 节未并入：{'、'.join(missing)}"
         reports.append(bits)

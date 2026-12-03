@@ -516,7 +516,7 @@ def volume_basis(tid, doc):
     from .asset_usage import basis as asset_basis
     from .source_usage import basis as reference_basis
     from .document_format import inspect_rules
-    return page_flow.digest({'references':reference_basis(tid,['guide','promises',*paths]), 'formatting':inspect_rules(tid), 'assets':asset_basis(tid,['guide','promises',*paths]), 'document': doc, 'numbering': content.get('numbering'),
+    return page_flow.digest({'assembly_version': 2, 'references':reference_basis(tid,['guide','promises',*paths]), 'formatting':inspect_rules(tid), 'assets':asset_basis(tid,['guide','promises',*paths]), 'document': doc, 'numbering': content.get('numbering'),
                              'page_target': content.get('page_target'),
                              'source_analysis': page_flow.outline_input_version(tid), 'bidder':bidder.basis(tid),
                              'files': {p: page_flow.file_hash(root / p) if (root / p).is_file() else None for p in paths}})

@@ -302,7 +302,7 @@ def validate_docx_file(p: Path, block_ids: list[str] | None = None, section_titl
     outline_paras = [str(i) for i, para in enumerate(doc.paragraphs, 1) if (ppr := para._p.find(qn('w:pPr'))) is not None and ppr.find(qn('w:outlineLvl')) is not None]
     if outline_paras:
         shown = '、'.join((f'P{x}' for x in outline_paras[:6])) + ('…' if len(outline_paras) > 6 else '')
-        notes.append(f'〔大纲级别〕{len(outline_paras)} 段直挂大纲级别（{shown}）——历史拷贝残留，Word 导航窗格会出现树外条目（合册会自动摘出）；如需正文层级请改用标题样式')
+        notes.append(f'〔大纲级别〕{len(outline_paras)} 段直挂大纲级别（{shown}）——合册按标题样式识别并重排正文标题层级；需要进入导航的标题请使用标题样式')
     heading_ids = _heading_style_ids(doc)
     numbered_style_ids: set[str] = set()
     for sid in heading_ids:
@@ -323,5 +323,5 @@ def validate_docx_file(p: Path, block_ids: list[str] | None = None, section_titl
     numbered_paras = [str(i) for i, para in enumerate(doc.paragraphs, 1) if _para_numbered(para)]
     if numbered_paras:
         shown = '、'.join((f'P{x}' for x in numbered_paras[:6])) + ('…' if len(numbered_paras) > 6 else '')
-        notes.append(f'〔自动编号〕{len(numbered_paras)} 个标题段带自动编号（{shown}）——素材拷入残留，整本会渲染素材内部层级号（合册会自动剥除）；无需处理，继续写作即可')
+        notes.append(f'〔自动编号〕{len(numbered_paras)} 个标题段带自动编号（{shown}）——合册会按整本层级重排正文标题，并按整本编号方案统一编号')
     return [], adoption + issues + warnings, notes
