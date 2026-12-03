@@ -72,7 +72,8 @@ to { transform: rotate(360deg); } }
 .bp-btn[data-kind="primary"]:hover { background: var(--bid-color-primary-hover); }
 .bp-btn[data-kind="danger"] { color: var(--bid-color-error-text); border-color: var(--bid-color-error-border); }
 .bp-btn:disabled { opacity: .5; cursor: default; }
-a.bp-btn { text-decoration: none; display: inline-block; line-height: 1.5; }
+/* 与 <button> 一致按边框盒计算尺寸并居中，避免工具栏最小高度叠加内边距后链接按钮变高。 */
+a.bp-btn { text-decoration: none; display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; }
 .bp-btn[data-kind="gold"] {
   color: var(--bid-color-warning-text); border-color: var(--bid-color-warning-border);
   background: var(--bid-color-surface);
