@@ -9,14 +9,16 @@ import {reviewLabels} from '../components/ReviewWorkspace';
 export type ListMode='analysis'|'build'|'review';
 type UploadAttempt={file:File;requestId:string;task?:Task};
 // Notice actions survive page changes; deliver retries to the mounted list.
+// Last list read; a remount shows it at once and refreshes in the background.
+let lastTasks:Task[]|null=null;
 let retryUpload:((attempt:UploadAttempt)=>Promise<void>)|undefined;
 const stages:Record<Stage,string>={new:'待解读',parsed:'已解析',analyzed:'已有解读',outlined:'已有目录',drafting:'编写中',delivered:'已合册'};
 const filters={analysis:[['unread','未解读'],['analyzed','已有解读'],['all','总数']],build:[['unread','未解读'],['ready','待制作'],['outlined','制作中'],['delivered','已合册'],['all','总数']],review:[['pending','待审核'],['reviewed','已审核'],['all','总数']]} as const;
 function matches(stage:Stage,key:string){if(key==='all')return true;if(key==='unread')return ['new','parsed'].includes(stage);if(key==='ready')return stage==='analyzed';if(key==='analyzed')return ['analyzed','outlined','drafting','delivered'].includes(stage);if(key==='outlined')return ['outlined','drafting'].includes(stage);return stage===key}
 function taskMatches(task:Task,key:string){return key==='pending'?task.review_status!=='reviewed':key==='reviewed'?task.review_status==='reviewed':matches(task.stage,key)}
 export function TenderList({mode,onOpen}:{mode:ListMode;onOpen:(id:string,target:ListMode)=>void}){
- const [tasks,setTasks]=useState<Task[]>([]),[filter,setFilter]=useState('all'),[page,setPage]=useState(1),[pageSize,setPageSize]=useState(10),[busy,setBusy]=useState(false),[loaded,setLoaded]=useState(false),[loading,setLoading]=useState(true),[remove,setRemove]=useState<Task|null>(null);const active=useRef(true),sequence=useRef(0),lock=useRef(false),uploadAttempt=useRef<UploadAttempt|null>(null);
- const load=useCallback(async()=>{const seq=++sequence.current;setLoading(true);try{const result=await request<{tasks:Task[]}>('/tasks');if(!active.current||seq!==sequence.current)return;setTasks(result.tasks);setLoaded(true);clearNotice('task-list')}catch(e){if(active.current&&seq===sequence.current)reportError(e,{id:'task-list',scope:'list',title:'项目列表读取未完成'})}finally{if(active.current&&seq===sequence.current)setLoading(false)}},[]);
+ const [tasks,setTasks]=useState<Task[]>(()=>lastTasks??[]),[filter,setFilter]=useState('all'),[page,setPage]=useState(1),[pageSize,setPageSize]=useState(10),[busy,setBusy]=useState(false),[loaded,setLoaded]=useState(lastTasks!==null),[loading,setLoading]=useState(true),[remove,setRemove]=useState<Task|null>(null);const active=useRef(true),sequence=useRef(0),lock=useRef(false),uploadAttempt=useRef<UploadAttempt|null>(null);
+ const load=useCallback(async()=>{const seq=++sequence.current;setLoading(true);try{const result=await request<{tasks:Task[]}>('/tasks');if(!active.current||seq!==sequence.current)return;lastTasks=result.tasks;setTasks(result.tasks);setLoaded(true);clearNotice('task-list')}catch(e){if(active.current&&seq===sequence.current)reportError(e,{id:'task-list',scope:'list',title:'项目列表读取未完成'})}finally{if(active.current&&seq===sequence.current)setLoading(false)}},[]);
  useEffect(()=>{active.current=true;void load();return()=>{active.current=false;sequence.current++}},[load]);
  useEffect(()=>{const changed=()=>void load();window.addEventListener('ooo-bidpliot:changed',changed);return()=>window.removeEventListener('ooo-bidpliot:changed',changed)},[load]);
  const filtered=useMemo(()=>tasks.filter(t=>taskMatches(t,filter)),[tasks,filter]);const totalPages=Math.max(1,Math.ceil(filtered.length/pageSize));
@@ -50,6 +52,8 @@ export function TenderList({mode,onOpen}:{mode:ListMode;onOpen:(id:string,target
  };
  useEffect(()=>{const retry=(attempt:UploadAttempt)=>upload(attempt.file,attempt);retryUpload=retry;return()=>{if(retryUpload===retry)retryUpload=undefined}},[upload]);
  const archive=async()=>{if(!remove||busy)return;setBusy(true);try{await request(`/tasks/${remove.id}`,{method:'DELETE'});
+  // 归档已成功：立即移除，不等重新读取，避免切换栏目时仍显示可点击的已归档项目。
+  const archivedId=remove.id;lastTasks=lastTasks?.filter(t=>t.id!==archivedId)??null;setTasks(items=>items.filter(t=>t.id!==archivedId));
   const requestId=remove.id.slice(2).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/,'$1-$2-$3-$4-$5');
   clearNotice('upload:'+requestId);if(uploadAttempt.current?.requestId===requestId)uploadAttempt.current=null;
   setRemove(null);await load();clearNotice('archive')}catch(e){reportError(e,{id:'archive',scope:'list',title:'项目归档未完成'})}finally{setBusy(false)}};

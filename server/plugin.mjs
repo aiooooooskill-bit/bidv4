@@ -1,5 +1,5 @@
 import {createReadStream,createWriteStream} from 'node:fs';
-import {stat,mkdir,rm} from 'node:fs/promises';
+import {stat,mkdir,rm,readdir} from 'node:fs/promises';
 import {resolve,extname,sep,join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {pipeline} from 'node:stream/promises';
@@ -27,6 +27,8 @@ async function input(req,unlimitedUpload=false){
 }
 function send(res,value,status=200){res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(value))}
 async function file(res,path,name,media,head=false){const info=await stat(path);res.writeHead(200,{'Content-Type':media??'application/octet-stream','Content-Length':info.size,'X-Content-Type-Options':'nosniff',...(name?{'Content-Disposition':`attachment; filename*=UTF-8''${encodeURIComponent(name)}`}:{})});if(head)res.end();else await pipeline(createReadStream(path),res)}
+// The browser renderer polls every few seconds; only start Python when a figure is queued.
+async function renderRequests(){try{return (await readdir(join(dataRoot,'renders'))).some(name=>name.toLowerCase().endsWith('.json'))}catch(error){return error.code!=='ENOENT'}}
 export async function apply(ctx){
  await assertInstallation(root);
  await mountDataDirectory(root);
@@ -96,7 +98,7 @@ export async function apply(ctx){
     if(operation==='export'&&method==='POST'){const state=await runtime.assertIdle(tid);if(state.lot&&!state.lot.current)throw new BusinessError(409,'共享招标原文或解读已变化，不能合册');if(body.input_version!==state.input_versions.revise)throw new BusinessError(409,'合册依据已变化，请刷新页面后继续');send(res,await business(scope.ctx,'export',{}, {taskId:tid,signal:controller.signal}));return}
     throw new BusinessError(405,'操作不支持');
    }
-   if(path==='/render/pending'&&method==='GET'){send(res,await business(scope.ctx,'render_pending'));return}
+   if(path==='/render/pending'&&method==='GET'){send(res,await renderRequests()?await business(scope.ctx,'render_pending'):{requests:[]});return}
    if(path==='/render/figure'&&method==='POST'){send(res,await business(scope.ctx,'render_fulfill',{request_id:body.request_id,file:parsed.upload?.path}));return}
    if(method==='PUT'&&(match=path.match(/^\/projects\/([^/]+)\/bidder$/))){send(res,await runtime.saveBidder(match[1],body));return}
    if(query.task_id&&((path==='/files'&&method==='POST')||(/^\/files\/[^/]+$/.test(path)&&method==='DELETE'))){send(res,await runtime.sourceFile(method,path,query,parsed.upload,controller.signal),method==='POST'?201:200);return}

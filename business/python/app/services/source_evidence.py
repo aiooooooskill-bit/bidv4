@@ -1,4 +1,5 @@
 """Version-bound, literal text selections shared by saved MD and its popup."""
+import copy
 import hashlib
 import json
 import re
@@ -6,6 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from .. import artifact_store
+from ..read_scope import cached
 from ..markdown import parse_markdown, iter_tables, markdown_text
 from ..source_lines import split_source_lines
 from .errors import BusinessError
@@ -21,6 +23,11 @@ def _store(tid):
 
 
 def _records(tid):
+    # Shared inside a read scope; callers there only read it (resolve copies its value).
+    return cached(_read_records, tid)
+
+
+def _read_records(tid):
     path = _store(tid)
     return json.loads(path.read_text()) if path.exists() else {}
 
@@ -35,6 +42,10 @@ def active(tid, session=None, *, kinds=('discover','analyse','review')):
 
 
 def documents(tid, mode):
+    return [dict(doc) for doc in cached(_documents, tid, mode)]
+
+
+def _documents(tid, mode):
     if mode == 'review':
         from .review import evidence_documents
         return list(evidence_documents(tid).values())
@@ -51,7 +62,11 @@ def selected_documents(tid, session):
 
 
 def _text(doc):
-    raw = Path(doc['path']).read_bytes()
+    return cached(_read_text, doc['path'])
+
+
+def _read_text(path):
+    raw = Path(path).read_bytes()
     text = '\n'.join(split_source_lines(raw.decode('utf-8')))
     if raw.endswith(b'\n'):
         text += '\n'
@@ -80,7 +95,7 @@ def register(tid, mode, doc, start, end, ranges, action_id, applicability=None):
                  source_sha256=doc['sha256'],parse_sha256=parse_hash,start=lo,end=hi,
                  positions=positions,quote_sha256=hashlib.sha256(selected.encode()).hexdigest())
     with artifact_store.write_lock():
-        records = _records(tid)
+        records = _read_records(tid)
         key=next((k for k,row in records.items() if re.fullmatch(REFERENCE_ID,k) and {name:item for name,item in row.items() if name!='issuers'}==value),None)
         if key is None:
             base=f'd{doc["ordinal"]}L{lo}'
@@ -147,7 +162,7 @@ def resolve(tid, key, mode):
     text,version=_text(doc)
     if version!=value['parse_sha256'] or hashlib.sha256(''.join(text[a:b] for a,b in value['positions']).encode()).hexdigest()!=value['quote_sha256']:
         raise BusinessError(409, '依据解析版本或选区已变化，请重新选择原文')
-    return value, text
+    return copy.deepcopy(value), text
 
 
 def _bindings_path(tid):

@@ -91,12 +91,14 @@ async def dispatch():
         return {'content':for_task(args['task_id'],args['kind'],args['content'],args.get('action_id'))}
     if op=='analysis_markdown_status':
         from app.services.report_markdown import analysis_status
-        return analysis_status(args['task_id'])
+        with read_scope():
+            return analysis_status(args['task_id'])
     if op=='review_input':return review.set_input(args['task_id'],args['bids'])
     if op=='analysis_source_version':return page_flow.analysis_source_version(args['task_id'])
     if op=='lot_analysis_status':
         from app.services import lot_analysis
-        return lot_analysis.status(args['task_id'])
+        with read_scope():
+            return lot_analysis.status(args['task_id'])
     if op=='single_preparation_answers':
         from app.services.preparation_answers import receive
         receive(args['task_id'],args['questions'],args['batches'],args['session_id'])
