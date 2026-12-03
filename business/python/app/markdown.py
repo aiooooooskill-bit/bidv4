@@ -4,10 +4,16 @@ from typing import NamedTuple
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
 
+from .read_scope import cached
+
 _parser = MarkdownIt('commonmark').enable(['table', 'strikethrough'])
 
 
 def parse_markdown(content: str, *, source: str | None = None) -> list[Token]:
+    return cached(_parse_markdown, content, source)
+
+
+def _parse_markdown(content: str, source: str | None) -> list[Token]:
     # 业务按章节取片段时，引用式链接的定义仍可能在完整文件末尾。
     env = {}
     if source is not None:

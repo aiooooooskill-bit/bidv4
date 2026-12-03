@@ -5,6 +5,7 @@ import json
 
 from .. import artifact_store
 from ..config import data_dir
+from ..read_scope import cached
 from .errors import BusinessError
 
 
@@ -111,6 +112,10 @@ def deliverable_changes(tid):
 
 
 def published_ledger(tid):
+    return cached(_published_ledger, tid, copy_result=True)
+
+
+def _published_ledger(tid):
     from .page_flow import directory
 
     if not path(tid).is_file():

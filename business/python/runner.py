@@ -5,6 +5,7 @@ from pydantic import BaseModel,TypeAdapter,create_model,ConfigDict,Field
 request=json.load(sys.stdin);os.environ['DATA_DIR']=request['data_root']
 from app import db,artifact_store,runctx,task_stage
 from app.file_lock import file_lock
+from app.read_scope import read_scope
 from app.services.errors import BusinessError,FileDownload,IncomingFile,Response
 from app.services import page_flow, build_state, review
 from app.tools import TOOLS
@@ -106,10 +107,13 @@ async def dispatch():
         if op=='lot_inputs_require':lot_inputs.require(args['task_id'])
         else:lot_inputs.answer(args['task_id'],args['action_id'],args['batches'])
         return {'ok':True}
-    if op=='state':return state(args['task_id'])
+    if op=='state':
+        with read_scope():
+            return state(args['task_id'])
     if op=='tasks':
         from app.services import lots
-        return {'tasks':task_stage.enrich([task for task in db.list_tasks() if not lots.metadata(task['id'])])}
+        with read_scope():
+            return {'tasks':task_stage.enrich([task for task in db.list_tasks() if not lots.metadata(task['id'])])}
     if op=='lots_list':
         from app.services import lots
         return {'lots': lots.list_lots(args['task_id']), 'version': lots.snapshot_version(args['task_id']), 'selection': lots.selection(args['task_id']), 'candidates': lots.candidates(args['task_id'])}

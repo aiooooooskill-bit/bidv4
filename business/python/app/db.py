@@ -5,6 +5,7 @@ import sqlite3
 import uuid
 from datetime import datetime, timezone
 from .config import app_db_path
+from .read_scope import scoped_connection
 logger = logging.getLogger(__name__)
 _SCHEMA = """
 
@@ -92,12 +93,19 @@ CREATE INDEX IF NOT EXISTS idx_kb_items_review ON kb_items(review_status);
 CREATE INDEX IF NOT EXISTS idx_mt_blocks_file ON mt_blocks(file_id);
 """
 
-def _conn() -> sqlite3.Connection:
+def _conn():
+    return scoped_connection(_open_connection)
+
+def _open_connection() -> sqlite3.Connection:
     app_db_path().parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(app_db_path()), isolation_level=None, check_same_thread=False, timeout=3.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute('PRAGMA journal_mode=WAL;')
-    conn.execute('PRAGMA foreign_keys=ON;')
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA journal_mode=WAL;')
+        conn.execute('PRAGMA foreign_keys=ON;')
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 def init_db() -> None:

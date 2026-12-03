@@ -1,6 +1,7 @@
 """制作依据与实际文件对账；保存正文，不通过删除文件处理目录变化。"""
 import json
 from .. import artifact_store, db
+from ..read_scope import cached
 from . import page_flow
 from . import bidder
 from ..tools.body_contract import body_nodes_for_task, multi_volume, volume_key, sanitize_name, document_name, section_identity
@@ -29,6 +30,10 @@ def guide_reference_issues(tid, content, evidence_hash=None, *, preflight=True):
 
 
 def sections(tid):
+    return cached(_sections, tid, copy_result=True)
+
+
+def _sections(tid):
     directory = page_flow.directory(tid)
     if not directory:
         return []
